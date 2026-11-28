@@ -248,6 +248,20 @@ pub fn install(
         .timeout_connect(std::time::Duration::from_secs(30))
         .timeout_read(std::time::Duration::from_secs(60))
         .build();
+    install_with_agent(id, voices_dir, mirror, progress, cancel, &agent)
+}
+
+/// [`install`] through the caller's agent: a host whose network needs its
+/// own TLS roots (a proxy that re-terminates HTTPS with its own CA) or its
+/// own timeouts builds the agent once and hands it in.
+pub fn install_with_agent(
+    id: &str,
+    voices_dir: &Path,
+    mirror: Option<&str>,
+    progress: Progress<'_>,
+    cancel: &AtomicBool,
+    agent: &ureq::Agent,
+) -> Result<PathBuf, String> {
     install_with(id, voices_dir, mirror, progress, cancel, &|url| {
         let response = agent.get(url).call().map_err(|e| match e {
             ureq::Error::Status(code, _) => format!("{url} answered {code}"),

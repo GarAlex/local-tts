@@ -352,7 +352,10 @@ impl Kokoro {
                 "speed" => Tensor::from_array(([1usize], vec![1.0 / duration_scale]))?
             ])?;
             let (_, samples) = outputs["waveform"].try_extract_tensor::<f32>()?;
-            if samples.is_empty() || samples.iter().any(|s| !s.is_finite()) {
+            // A broken int8 kernel (an AVX-512/AMX x86 CPU, issue
+            // GarAlex/promoshot#31) can also answer finite samples of 1e15,
+            // which would encode as full-scale noise: refused the same way.
+            if samples.is_empty() || samples.iter().any(|s| !s.is_finite() || s.abs() > 4.0) {
                 return Ok(None);
             }
             let durations: Vec<f32> = match outputs.get("durations") {
