@@ -277,22 +277,27 @@ impl Vits {
         let mut output = None;
         for chunk in chunks {
             crate::paragraph::check_cancel(cancel).map_err(Error)?;
-            let mut tokens = vec![0];
-            for c in chunk.chars() {
-                tokens.push(self.symbols[&c]);
-                tokens.push(0);
-            }
-            if self.manifest.frontend == crate::piper_training::VERSION {
-                tokens = crate::piper_training::encode(&chunk).map_err(Error)?;
-            }
-            if self.manifest.frontend == crate::vosk::TRAINING_VERSION {
-                tokens = crate::vosk::encode_training(&chunk).map_err(Error)?;
-            }
-            if self.manifest.frontend == crate::neon::VERSION {
-                tokens = crate::neon::encode(&chunk, request.language).map_err(Error)?;
-            } else if self.manifest.frontend == crate::css10::VERSION {
-                tokens = crate::css10::encode(&chunk).map_err(Error)?;
-            }
+            let tokens = match self.manifest.frontend.as_str() {
+                crate::piper_training::VERSION => {
+                    crate::piper_training::encode(&chunk).map_err(Error)?
+                }
+                crate::vosk::TRAINING_VERSION => {
+                    crate::vosk::encode_training(&chunk).map_err(Error)?
+                }
+                crate::neon::VERSION => {
+                    crate::neon::encode(&chunk, request.language).map_err(Error)?
+                }
+                crate::css10::VERSION => crate::css10::encode(&chunk).map_err(Error)?,
+                _ => {
+                    let mut tokens = Vec::with_capacity(chunk.chars().count() * 2 + 1);
+                    tokens.push(0);
+                    for c in chunk.chars() {
+                        tokens.push(self.symbols[&c]);
+                        tokens.push(0);
+                    }
+                    tokens
+                }
+            };
             crate::paragraph::append(
                 &mut output,
                 self.synthesize_tokens(&tokens, request.duration_scale)?,

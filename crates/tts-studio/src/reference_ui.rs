@@ -12,12 +12,13 @@ enum ResultEvent {
     Saved(Result<PathBuf, String>),
 }
 pub enum Action {
-    Play(Audio),
+    Play(Arc<Audio>),
     Select(PathBuf),
 }
 pub struct Panel {
     source: Option<PathBuf>,
     audio: Option<Arc<Audio>>,
+    peaks: Vec<f32>,
     start: f64,
     end: f64,
     pending: bool,
@@ -31,6 +32,7 @@ impl Default for Panel {
         Self {
             source: None,
             audio: None,
+            peaks: Vec::new(),
             start: 0.0,
             end: 0.0,
             pending: false,
@@ -63,6 +65,7 @@ impl Panel {
                 ResultEvent::Imported(Ok((path, audio))) => {
                     self.start = 0.0;
                     self.end = (audio.samples.len() as f64 / audio.sample_rate as f64).min(15.0);
+                    self.peaks = crate::collection_ui::compute_peaks(&audio.samples, 512);
                     self.source = Some(path);
                     self.audio = Some(Arc::new(audio));
                     self.status =
@@ -91,14 +94,21 @@ impl Panel {
                 if let Some(audio) = &self.audio {
                     let duration = audio.samples.len() as f64 / audio.sample_rate as f64;
                     ui.label(format!("{} • {:.2} seconds", self.source.as_ref().unwrap().display(), duration));
+                    crate::collection_ui::draw_waveform(ui, &self.peaks, duration, self.start, self.end);
                     ui.horizontal(|ui| {
-                        ui.label("Start (seconds)"); ui.add(egui::DragValue::new(&mut self.start).speed(0.1).range(0.0..=duration));
-                        ui.label("End (seconds)"); ui.add(egui::DragValue::new(&mut self.end).speed(0.1).range(0.0..=duration));
+                        ui.label("Start (seconds)");
+                        if ui.add(egui::DragValue::new(&mut self.start).speed(0.1).range(0.0..=duration)).changed() && self.start > self.end {
+                            self.end = self.start;
+                        }
+                        ui.label("End (seconds)");
+                        if ui.add(egui::DragValue::new(&mut self.end).speed(0.1).range(0.0..=duration)).changed() && self.end < self.start {
+                            self.start = self.end;
+                        }
                     });
-                    ui.label(format!("Selected: {:.2} seconds", self.end - self.start));
+                    ui.label(format!("Selected: {:.2} seconds", (self.end - self.start).max(0.0)));
                     ui.horizontal(|ui| {
                         if ui.button("Preview selection").clicked() {
-                            match self.selected() { Ok(audio) => action = Some(Action::Play(audio)), Err(e) => self.status = e }
+                            match self.selected() { Ok(audio) => action = Some(Action::Play(Arc::new(audio))), Err(e) => self.status = e }
                         }
                         if ui.button("Save and use reference…").clicked() {
                             match self.selected() {

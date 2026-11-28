@@ -1,4 +1,4 @@
-use local_tts_core::{Language, SynthesisRequest, Synthesizer};
+use local_tts_core::{Language, SpokenWord, SynthesisRequest, Synthesizer, TimedSynthesizer};
 use std::{
     collections::BTreeMap, io::Read, path::Path, process::ExitCode, sync::atomic::AtomicBool,
 };
@@ -16,6 +16,8 @@ const BACKENDS: [&str; 10] = [
 ];
 /// Backends whose English CMU frontend accepts `--lexicon`.
 const LEXICON_BACKENDS: [&str; 4] = ["kokoro", "inflect", "kitten", "vits"];
+/// Backends that implement `TimedSynthesizer`.
+const TIMING_BACKENDS: [&str; 2] = ["kokoro", "kitten"];
 const HELP: &str = "tts-speak — offline text to WAV, using local-tts-core
 Usage: tts-speak --model FOLDER --output FILE.wav [options]
        tts-speak --list-voices [--backend NAME] [--model FOLDER]
@@ -27,9 +29,11 @@ Usage: tts-speak --model FOLDER --output FILE.wav [options]
   --speaker NAME                                      (defaults: af_heart / F01 / lada / default)
   --duration-scale NUMBER                             (default 1)
   --reference FILE.wav | --profile FOLDER              (Chatterbox only)
+  --exaggeration NUMBER                               Chatterbox expressiveness 0–1 (default 0.5)
   --description TEXT                                  (required for qwen-design)
   --lexicon FILE                                      CMU-format extra words (English kokoro/inflect/kitten/vits)
   --guess-unknown                                     guess words the dictionary lacks, and list the guesses
+  --timings                                           predict word timings (kokoro/kitten; included in --json)
   --json                                              print a JSON result on stdout
   --list-voices                                       print the backend's speakers/languages as JSON
                                                       (--model required for piper and vits)
@@ -38,7 +42,7 @@ Usage: tts-speak --model FOLDER --output FILE.wav [options]
   --mirror URL                                        try URL/ID/FILE before the pinned upstream URL
   --force                                             replace an existing output
   --help | --version
-Models must already be installed. No downloads, GUI, training, or Python runtime.";
+Synthesis uses already-installed models. No downloads during synthesis; no GUI, training, or Python runtime.";
 fn read_text(reader: impl Read) -> Result<String, String> {
     let mut text = String::new();
     reader
@@ -51,7 +55,7 @@ fn read_text(reader: impl Read) -> Result<String, String> {
     Ok(text)
 }
 fn run(args: Vec<String>) -> Result<(), String> {
-    if args == ["--help"] || args == ["-h"] {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{HELP}");
         return Ok(());
     }
@@ -69,6 +73,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             "--list-voices",
             "--catalog",
             "--guess-unknown",
+            "--timings",
         ]
         .contains(&key.as_str())
         {
@@ -88,6 +93,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             "--duration-scale",
             "--reference",
             "--profile",
+            "--exaggeration",
             "--description",
             "--lexicon",
             "--install",
@@ -167,7 +173,25 @@ fn run(args: Vec<String>) -> Result<(), String> {
     if guess_unknown && !LEXICON_BACKENDS.contains(&backend) {
         return Err("--guess-unknown requires kokoro, inflect, kitten or vits".into());
     }
+    let want_timings = flags.contains("--timings");
+    if want_timings && !TIMING_BACKENDS.contains(&backend) {
+        return Err("--timings requires kokoro or kitten".into());
+    }
+    let exaggeration = match get("--exaggeration") {
+        Some(raw) => {
+            if backend != "chatterbox" {
+                return Err("--exaggeration requires chatterbox".into());
+            }
+            let value: f32 = raw.parse().map_err(|_| "invalid exaggeration")?;
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err("exaggeration must be between 0 and 1".into());
+            }
+            Some(value)
+        }
+        None => None,
+    };
     let mut guesses: Vec<local_tts_core::english::Guess> = Vec::new();
+    let mut word_timings: Option<(Vec<SpokenWord>, f64)> = None;
     let language: Language = get("--language")
         .unwrap_or("en")
         .parse()
@@ -247,7 +271,15 @@ fn run(args: Vec<String>) -> Result<(), String> {
             if guess_unknown {
                 engine.set_fallback(true).map_err(|e| e.to_string())?;
             }
-            let audio = engine.synthesize(&request).map_err(|e| e.to_string())?;
+            let audio = if want_timings {
+                let timed = engine
+                    .synthesize_timed(&request)
+                    .map_err(|e| e.to_string())?;
+                word_timings = Some((timed.words, timed.frame_seconds));
+                timed.audio
+            } else {
+                engine.synthesize(&request).map_err(|e| e.to_string())?
+            };
             guesses = engine.take_guesses();
             audio
         }
@@ -260,7 +292,15 @@ fn run(args: Vec<String>) -> Result<(), String> {
             if guess_unknown {
                 engine.set_fallback(true).map_err(|e| e.to_string())?;
             }
-            let audio = engine.synthesize(&request).map_err(|e| e.to_string())?;
+            let audio = if want_timings {
+                let timed = engine
+                    .synthesize_timed(&request)
+                    .map_err(|e| e.to_string())?;
+                word_timings = Some((timed.words, timed.frame_seconds));
+                timed.audio
+            } else {
+                engine.synthesize(&request).map_err(|e| e.to_string())?
+            };
             guesses = engine.take_guesses();
             audio
         }
@@ -294,6 +334,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 )
                 .map_err(|e| e.to_string())?
             };
+            if let Some(value) = exaggeration {
+                engine.set_exaggeration(value).map_err(|e| e.to_string())?;
+            }
             engine.synthesize(&request).map_err(|e| e.to_string())?
         }
         "qwen-design" => local_tts_core::qwen_design::QwenDesign::load(model)
@@ -320,22 +363,28 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     let seconds = audio.samples.len() as f64 / audio.sample_rate as f64;
     if flags.contains("--json") {
-        println!(
-            "{}",
-            serde_json::json!({
-                "output": output.display().to_string(),
-                "format": "wav",
-                "seconds": (seconds * 1000.0).round() / 1000.0,
-                "sampleRate": audio.sample_rate,
-                "backend": backend,
-                "language": language.code(),
-                "speaker": speaker,
-                "guessed": guesses.iter().map(|g| serde_json::json!({
-                    "word": g.word, "arpabet": g.arpabet, "method": g.method,
-                    "confidence": g.confidence, "unsure": g.unsure(),
-                })).collect::<Vec<_>>(),
-            })
-        );
+        let mut report = serde_json::json!({
+            "output": output.display().to_string(),
+            "format": "wav",
+            "seconds": (seconds * 1000.0).round() / 1000.0,
+            "sampleRate": audio.sample_rate,
+            "backend": backend,
+            "language": language.code(),
+            "speaker": speaker,
+            "guessed": guesses.iter().map(|g| serde_json::json!({
+                "word": g.word, "arpabet": g.arpabet, "method": g.method,
+                "confidence": g.confidence, "unsure": g.unsure(),
+            })).collect::<Vec<_>>(),
+        });
+        if let Some((words, frame_seconds)) = &word_timings {
+            report["frameSeconds"] = serde_json::json!(frame_seconds);
+            report["words"] = serde_json::json!(words);
+        }
+        println!("{report}");
+    } else if let Some((words, _)) = &word_timings {
+        for word in words {
+            eprintln!("timing: {:.3}..{:.3} {}", word.start, word.end, word.text);
+        }
     }
     for guess in &guesses {
         // Lexicon-ready: paste the line into --lexicon to keep or correct it.
@@ -434,17 +483,13 @@ fn vits_manifest(model: &Path) -> Result<local_tts_core::voice::VoiceManifest, S
 /// Speakers and languages a backend accepts, as JSON. Only piper and vits
 /// read their package; the others are fixed by the backend.
 fn list_voices(backend: &str, model: Option<&Path>) -> Result<String, String> {
-    const CHATTERBOX: [&str; 8] = ["en", "de", "fr", "es", "it", "pt", "pl", "nl"];
+    const CHATTERBOX: [&str; 9] = ["en", "ru", "de", "fr", "es", "it", "pt", "pl", "nl"];
     let needs_model = || model.ok_or(format!("--list-voices for {backend} requires --model"));
     let (voices, languages): (Vec<String>, Vec<String>) = match backend {
-        "piper" => {
-            let engine =
-                local_tts_core::piper::Piper::load(needs_model()?).map_err(|e| e.to_string())?;
-            (
-                engine.speakers().map(String::from).collect(),
-                vec!["uk".into()],
-            )
-        }
+        "piper" => (
+            local_tts_core::piper::Piper::speakers_in(needs_model()?).map_err(|e| e.to_string())?,
+            vec!["uk".into()],
+        ),
         "vits" => {
             let manifest = vits_manifest(needs_model()?)?;
             (manifest.speakers, vec![manifest.language.code().into()])

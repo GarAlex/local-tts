@@ -34,6 +34,16 @@ pub struct TtsCancel {
 pub struct TtsAudio {
     audio: Audio,
 }
+struct TimedWord {
+    text: CString,
+    start: f64,
+    end: f64,
+}
+pub struct TtsTimedAudio {
+    audio: Audio,
+    words: Vec<TimedWord>,
+    frame_seconds: f64,
+}
 
 /// Initialize with tts_effects_default. All four fields must be finite.
 #[repr(C)]
@@ -577,6 +587,212 @@ pub unsafe extern "C" fn tts_audio_write_wav(
     })
 }
 /// # Safety
+/// Engine must remain live; error slot must be writable. Serialized with synthesis.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tts_engine_set_fallback(
+    engine: *mut TtsEngine,
+    enabled: i32,
+    error: *mut *mut c_char,
+) -> i32 {
+    boundary(error, || {
+        let engine = unsafe { engine.as_ref() }.ok_or("null engine")?;
+        let mut backend = engine
+            .backend
+            .lock()
+            .map_err(|_| "engine poisoned; reload it")?;
+        let enabled = enabled != 0;
+        match &mut *backend {
+            Backend::Kokoro(v) => v.set_fallback(enabled).map_err(|e| e.to_string()),
+            Backend::Compact(v) => v.set_fallback(enabled).map_err(|e| e.to_string()),
+            Backend::Vits(v) => v.set_fallback(enabled).map_err(|e| e.to_string()),
+            _ => Err(
+                "narration fallback requires Kokoro, Kitten, Inflect or English CMU VITS".into(),
+            ),
+        }
+    })
+}
+
+/// # Safety
+/// Engine and path must remain live; path must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tts_engine_add_lexicon(
+    engine: *mut TtsEngine,
+    path: *const c_char,
+    error: *mut *mut c_char,
+) -> i32 {
+    boundary(error, || {
+        let engine = unsafe { engine.as_ref() }.ok_or("null engine")?;
+        let path = Path::new(unsafe { text(path)? });
+        let mut backend = engine
+            .backend
+            .lock()
+            .map_err(|_| "engine poisoned; reload it")?;
+        match &mut *backend {
+            Backend::Kokoro(v) => v.add_lexicon(path).map(|_| ()).map_err(|e| e.to_string()),
+            Backend::Compact(v) => v.add_lexicon(path).map(|_| ()).map_err(|e| e.to_string()),
+            Backend::Vits(v) => v.add_lexicon(path).map(|_| ()).map_err(|e| e.to_string()),
+            _ => Err("lexicon requires Kokoro, Kitten, Inflect or English CMU VITS".into()),
+        }
+    })
+}
+
+/// # Safety
+/// Engine, strings, and optional cancel token must remain live; output/error slots fresh and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tts_synthesize_timed(
+    engine: *mut TtsEngine,
+    input: *const c_char,
+    language: u32,
+    speaker: *const c_char,
+    duration_scale: f32,
+    cancel: *const TtsCancel,
+    output: *mut *mut TtsTimedAudio,
+    error: *mut *mut c_char,
+) -> i32 {
+    boundary(error, || {
+        if output.is_null() {
+            return Err("null timed audio output".into());
+        }
+        unsafe {
+            *output = ptr::null_mut();
+        }
+        let engine = unsafe { engine.as_ref() }.ok_or("null engine")?;
+        let language = Language::from_abi(language)?;
+        let request = SynthesisRequest {
+            text: unsafe { text(input)? },
+            speaker: unsafe { text(speaker)? },
+            language,
+            duration_scale,
+        };
+        let fallback = AtomicBool::new(false);
+        let cancel = unsafe { cancel.as_ref() }.map_or(&fallback, |c| &c.flag);
+        let mut backend = engine
+            .backend
+            .lock()
+            .map_err(|_| "engine poisoned; reload it")?;
+        let timed = match &mut *backend {
+            Backend::Kokoro(engine) => engine
+                .synthesize_timed_cancellable(&request, cancel)
+                .map_err(|e| e.to_string())?,
+            Backend::Compact(engine) => engine
+                .synthesize_timed_cancellable(&request, cancel)
+                .map_err(|e| e.to_string())?,
+            _ => return Err("word timing requires Kokoro or Kitten".into()),
+        };
+        let words = timed
+            .words
+            .into_iter()
+            .map(|w| {
+                let text = CString::new(w.text.replace('\0', " ")).expect("sanitized word");
+                TimedWord {
+                    text,
+                    start: w.start,
+                    end: w.end,
+                }
+            })
+            .collect();
+        unsafe {
+            *output = Box::into_raw(Box::new(TtsTimedAudio {
+                audio: timed.audio,
+                words,
+                frame_seconds: timed.frame_seconds,
+            }));
+        }
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Timed audio must be live or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tts_timed_audio_samples(timed: *const TtsTimedAudio) -> *const f32 {
+    unsafe { timed.as_ref() }.map_or(ptr::null(), |t| t.audio.samples.as_ptr())
+}
+/// # Safety
+/// Timed audio must be live or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tts_timed_audio_length(timed: *const TtsTimedAudio) -> usize {
+    unsafe { timed.as_ref() }.map_or(0, |t| t.audio.samples.len())
+}
+/// # Safety
+/// Timed audio must be live or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tts_timed_audio_sample_rate(timed: *const TtsTimedAudio) -> u32 {
+    unsafe { timed.as_ref() }.map_or(0, |t| t.audio.sample_rate)
+}
+/// # Safety
+/// Timed audio must be live or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tts_timed_audio_frame_seconds(timed: *const TtsTimedAudio) -> f64 {
+    unsafe { timed.as_ref() }.map_or(0.0, |t| t.frame_seconds)
+}
+/// # Safety
+/// Timed audio must be live or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tts_timed_audio_word_count(timed: *const TtsTimedAudio) -> usize {
+    unsafe { timed.as_ref() }.map_or(0, |t| t.words.len())
+}
+/// # Safety
+/// Timed audio must be live or null. Returned pointer is valid until `tts_timed_audio_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tts_timed_audio_word_text(
+    timed: *const TtsTimedAudio,
+    index: usize,
+) -> *const c_char {
+    unsafe { timed.as_ref() }
+        .and_then(|t| t.words.get(index))
+        .map_or(ptr::null(), |w| w.text.as_ptr())
+}
+/// # Safety
+/// Timed audio must be live or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tts_timed_audio_word_start(
+    timed: *const TtsTimedAudio,
+    index: usize,
+) -> f64 {
+    unsafe { timed.as_ref() }
+        .and_then(|t| t.words.get(index))
+        .map_or(0.0, |w| w.start)
+}
+/// # Safety
+/// Timed audio must be live or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tts_timed_audio_word_end(
+    timed: *const TtsTimedAudio,
+    index: usize,
+) -> f64 {
+    unsafe { timed.as_ref() }
+        .and_then(|t| t.words.get(index))
+        .map_or(0.0, |w| w.end)
+}
+/// # Safety
+/// Timed audio must be live, path NUL-terminated UTF-8, error slot writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tts_timed_audio_write_wav(
+    timed: *const TtsTimedAudio,
+    path: *const c_char,
+    error: *mut *mut c_char,
+) -> i32 {
+    boundary(error, || {
+        let timed = unsafe { timed.as_ref() }.ok_or("null timed audio")?;
+        timed
+            .audio
+            .write_wav(Path::new(unsafe { text(path)? }))
+            .map_err(|e| e.to_string())
+    })
+}
+/// # Safety
+/// Free exactly once, after all readers complete. Null is allowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tts_timed_audio_free(timed: *mut TtsTimedAudio) {
+    if !timed.is_null() {
+        unsafe {
+            drop(Box::from_raw(timed));
+        }
+    }
+}
+
+/// # Safety
 /// Free exactly once, after all engine calls complete. Null is allowed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tts_engine_free(engine: *mut TtsEngine) {
@@ -725,6 +941,70 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<TtsEngine>();
         assert_send_sync::<TtsAudio>();
+        assert_send_sync::<TtsTimedAudio>();
+    }
+    #[test]
+    fn timed_audio_accessors_and_new_apis_handle_null_and_bounds() {
+        unsafe {
+            let mut error = ptr::null_mut();
+            assert_eq!(tts_engine_set_fallback(ptr::null_mut(), 1, &mut error), 1);
+            assert!(!error.is_null());
+            tts_error_free(error);
+            assert_eq!(
+                tts_engine_add_lexicon(ptr::null_mut(), c"x.dict".as_ptr(), &mut error),
+                1
+            );
+            assert!(!error.is_null());
+            tts_error_free(error);
+            let mut timed_out = ptr::dangling_mut::<TtsTimedAudio>();
+            assert_eq!(
+                tts_synthesize_timed(
+                    ptr::null_mut(),
+                    c"hello".as_ptr(),
+                    0,
+                    c"af_heart".as_ptr(),
+                    1.0,
+                    ptr::null(),
+                    &mut timed_out,
+                    &mut error
+                ),
+                1
+            );
+            assert!(timed_out.is_null());
+            tts_error_free(error);
+            assert!(tts_timed_audio_samples(ptr::null()).is_null());
+            assert_eq!(tts_timed_audio_length(ptr::null()), 0);
+            assert_eq!(tts_timed_audio_sample_rate(ptr::null()), 0);
+            assert_eq!(tts_timed_audio_word_count(ptr::null()), 0);
+            assert!(tts_timed_audio_word_text(ptr::null(), 0).is_null());
+            let timed = Box::into_raw(Box::new(TtsTimedAudio {
+                audio: Audio {
+                    sample_rate: 24000,
+                    samples: vec![0.1, 0.2],
+                },
+                words: vec![TimedWord {
+                    text: CString::new("hello").unwrap(),
+                    start: 0.05,
+                    end: 0.30,
+                }],
+                frame_seconds: 0.025,
+            }));
+            assert_eq!(tts_timed_audio_length(timed), 2);
+            assert_eq!(tts_timed_audio_sample_rate(timed), 24000);
+            assert_eq!(tts_timed_audio_frame_seconds(timed), 0.025);
+            assert_eq!(tts_timed_audio_word_count(timed), 1);
+            assert_eq!(
+                CStr::from_ptr(tts_timed_audio_word_text(timed, 0))
+                    .to_str()
+                    .unwrap(),
+                "hello"
+            );
+            assert_eq!(tts_timed_audio_word_start(timed, 0), 0.05);
+            assert_eq!(tts_timed_audio_word_end(timed, 0), 0.30);
+            assert!(tts_timed_audio_word_text(timed, 1).is_null());
+            tts_timed_audio_free(timed);
+            tts_timed_audio_free(ptr::null_mut());
+        }
     }
     #[test]
     fn effects_v2_layout_errors_do_not_read_legacy_tail() {

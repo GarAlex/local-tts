@@ -80,6 +80,12 @@ impl Piper {
     pub fn speakers(&self) -> impl Iterator<Item = &str> {
         self.config.speaker_id_map.keys().map(String::as_str)
     }
+    /// Read speaker names from `config.json` without loading the ONNX weights.
+    pub fn speakers_in(root: &Path) -> Result<Vec<String>, Error> {
+        let bytes = std::fs::read(root.join("config.json")).map_err(|e| Error(e.to_string()))?;
+        let config: Config = serde_json::from_slice(&bytes).map_err(|e| Error(e.to_string()))?;
+        Ok(config.speaker_id_map.into_keys().collect())
+    }
     /// Lowercase NFD codepoints, BOS/padding/EOS as in Piper's text frontend.
     /// Unsupported characters fail explicitly instead of silently disappearing.
     /// Reload user corrections without reloading the neural model. Failed reloads retain old corrections.
@@ -107,7 +113,7 @@ impl Piper {
         crate::context::stress(&corrected, Language::Uk).map_err(Error)
     }
     pub fn tokenize(&self, text: &str) -> Result<Vec<i64>, Error> {
-        tokenize(&self.prepare_text(text)?, &self.config.phoneme_id_map)
+        tokenize_prepared(&self.prepare_text(text)?, &self.config.phoneme_id_map)
     }
     pub fn synthesize_cancellable(
         &mut self,
@@ -132,7 +138,7 @@ impl Piper {
         // Validate the complete input before running any model chunk.
         let tokens = parts
             .iter()
-            .map(|part| self.tokenize(part))
+            .map(|part| tokenize_prepared(part, &self.config.phoneme_id_map))
             .collect::<Result<Vec<_>, _>>()?;
         let mut audio = None;
         for ids in tokens {
@@ -168,8 +174,14 @@ impl Synthesizer for Piper {
 pub fn prepare_text(text: &str) -> Result<String, String> {
     crate::text::prepare(text, Language::Uk)
 }
+#[cfg(test)]
 fn tokenize(text: &str, map: &BTreeMap<String, Vec<i64>>) -> Result<Vec<i64>, Error> {
-    let normalized = prepare_text(text).map_err(Error)?;
+    tokenize_prepared(&prepare_text(text).map_err(Error)?, map)
+}
+fn tokenize_prepared(
+    normalized: &str,
+    map: &BTreeMap<String, Vec<i64>>,
+) -> Result<Vec<i64>, Error> {
     if normalized.is_empty() {
         return Err(Error("empty input".into()));
     }

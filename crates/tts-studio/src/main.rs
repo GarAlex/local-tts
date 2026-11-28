@@ -17,6 +17,7 @@ use local_tts_core::{
     vosk::Vosk,
 };
 use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -32,6 +33,7 @@ use std::{
 enum Event {
     Log(String),
     Audio(Audio),
+    Guesses(Vec<local_tts_core::english::Guess>),
     Effects(
         u64,
         local_tts_core::effects::VoiceEffects,
@@ -97,6 +99,15 @@ enum Engine {
     Vosk(Vosk),
     Chatterbox(Box<local_tts_core::chatterbox::Chatterbox>),
 }
+type PreviewKey = (String, bool, bool, String);
+type PreviewCache = Option<(PreviewKey, Result<String, String>)>;
+
+struct MathFolderInfo {
+    size_label: String,
+    has_sequence: bool,
+    has_neural: bool,
+    language: Language,
+}
 struct Studio {
     tab: Tab,
     editor: collection_ui::Editor,
@@ -110,10 +121,18 @@ struct Studio {
     exaggeration: f32,
     voice_description: String,
     text: String,
+    last_sample_text: String,
     phonemes: bool,
+    narration_mode: bool,
+    lexicon_path: String,
+    guesses: Vec<local_tts_core::english::Guess>,
     test_voice: TestVoice,
     european_language: Language,
     kokoro_variant: KokoroVariant,
+    kokoro_installed_cache: Option<(String, HashSet<String>)>,
+    math_info_cache: Option<(String, MathFolderInfo)>,
+    preview_cache: PreviewCache,
+    train_bases_cache: Option<BTreeMap<String, bool>>,
     speaker: String,
     scale: f32,
     dataset: String,
@@ -130,7 +149,7 @@ struct Studio {
     busy: bool,
     synthesis_cancel: Option<Arc<AtomicBool>>,
     status: String,
-    logs: Vec<String>,
+    logs: VecDeque<String>,
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,
     child: Arc<Mutex<Option<Child>>>,
@@ -159,23 +178,41 @@ impl Studio {
         let playback = playback::Player::new(move |id, result| {
             let _ = playback_tx.send(Event::Playback(id, result));
         });
+        let kokoro_variant = if root.join("voices/kokoro-en-q8").is_dir() {
+            KokoroVariant::Q8
+        } else {
+            KokoroVariant::F32
+        };
+        let initial_text = "Hello world. This is a local speech test.".to_string();
         Self {
             tab: Tab::Test,
             editor: collection_ui::Editor::new(&root),
             close_dialog: false,
             pronunciation_editor: pronunciation_ui::Editor::default(),
-            voice: root.join("voices/kokoro-en").display().to_string(),
+            voice: root
+                .join("voices")
+                .join(kokoro_variant.folder())
+                .display()
+                .to_string(),
             reference_voice: String::new(),
             reference_editor: reference_ui::Panel::default(),
             profile_editor: profile_ui::Panel::default(),
             exaggeration: 0.5,
             voice_description: "A warm, calm adult male voice with a clear British accent.".into(),
-            text: "Hello world. This is a local speech test.".into(),
+            text: initial_text.clone(),
+            last_sample_text: initial_text,
             phonemes: false,
+            narration_mode: true,
+            lexicon_path: String::new(),
+            guesses: Vec::new(),
             test_voice: TestVoice::English,
             european_language: Language::Fr,
-            kokoro_variant: KokoroVariant::F32,
-            speaker: "lada".into(),
+            kokoro_variant,
+            kokoro_installed_cache: None,
+            math_info_cache: None,
+            preview_cache: None,
+            train_bases_cache: None,
+            speaker: local_tts_core::kokoro::DEFAULT_VOICE.into(),
             scale: 1.0,
             dataset: String::new(),
             output: root.join("checkpoints/my-voice").display().to_string(),
@@ -191,7 +228,7 @@ impl Studio {
             busy: false,
             synthesis_cancel: None,
             status: "Ready".into(),
-            logs: Vec::new(),
+            logs: VecDeque::new(),
             tx,
             rx,
             child: Arc::new(Mutex::new(None)),
@@ -201,6 +238,86 @@ impl Studio {
             playback,
             root,
         }
+    }
+    fn clear_engine_async(&self) {
+        let cache = self.engine.clone();
+        thread::spawn(move || {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = None;
+            }
+        });
+    }
+    fn set_sample_text_if_default(&mut self, sample: String) {
+        if self.text.trim().is_empty() || self.text == self.last_sample_text {
+            self.text = sample.clone();
+        }
+        self.last_sample_text = sample;
+    }
+    fn kokoro_installed(&mut self) -> &HashSet<String> {
+        let needs_refresh = self
+            .kokoro_installed_cache
+            .as_ref()
+            .is_none_or(|(dir, _)| dir != &self.voice);
+        if needs_refresh {
+            let folder = Path::new(&self.voice);
+            let installed: HashSet<String> = local_tts_core::kokoro::voices()
+                .into_iter()
+                .filter(|v| folder.join(format!("{}.bin", v.name)).is_file())
+                .map(|v| v.name)
+                .collect();
+            self.kokoro_installed_cache = Some((self.voice.clone(), installed));
+        }
+        &self.kokoro_installed_cache.as_ref().unwrap().1
+    }
+    fn math_folder_info(&mut self) -> &MathFolderInfo {
+        let needs_refresh = self
+            .math_info_cache
+            .as_ref()
+            .is_none_or(|(dir, _)| dir != &self.voice);
+        if needs_refresh {
+            let folder = Path::new(&self.voice);
+            let bytes: u64 = ["model.onnx", "encoder.onnx", "latent.onnx", "decoder.onnx"]
+                .iter()
+                .filter_map(|name| std::fs::metadata(folder.join(name)).ok())
+                .map(|m| m.len())
+                .sum();
+            let size_label = if bytes > 0 {
+                format!("{:.2} MB graphs", bytes as f64 / 1_000_000.0)
+            } else {
+                "model not found".into()
+            };
+            let has_sequence = folder.join("sequence.json").exists();
+            let has_neural = folder.join("arithmetic-neural.json").exists();
+            let language = std::fs::read(folder.join("sequence.json"))
+                .or_else(|_| std::fs::read(folder.join("arithmetic-neural.json")))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| match v["language"].as_str() {
+                    Some("ru") => Some(Language::Ru),
+                    Some("uk") => Some(Language::Uk),
+                    _ => None,
+                })
+                .unwrap_or(Language::En);
+            self.math_info_cache = Some((
+                self.voice.clone(),
+                MathFolderInfo {
+                    size_label,
+                    has_sequence,
+                    has_neural,
+                    language,
+                },
+            ));
+        }
+        &self.math_info_cache.as_ref().unwrap().1
+    }
+    fn base_exists_cached(&mut self, rel: &str) -> bool {
+        let cache = self.train_bases_cache.get_or_insert_with(BTreeMap::new);
+        if let Some(&exists) = cache.get(rel) {
+            return exists;
+        }
+        let exists = self.root.join(rel).exists();
+        cache.insert(rel.to_string(), exists);
+        exists
     }
     fn begin(&mut self, status: &str) {
         self.busy = true;
@@ -249,22 +366,24 @@ impl Studio {
                     }
                 });
                 *holder.lock().unwrap() = Some(child);
-                let status = loop {
-                    let status = holder
+                let wait_result = loop {
+                    let poll = holder
                         .lock()
                         .unwrap()
                         .as_mut()
                         .unwrap()
                         .try_wait()
-                        .map_err(|e| e.to_string())?;
-                    if let Some(status) = status {
-                        break status;
+                        .map_err(|e| e.to_string());
+                    match poll {
+                        Ok(Some(status)) => break Ok(status),
+                        Ok(None) => thread::sleep(Duration::from_millis(100)),
+                        Err(error) => break Err(error),
                     }
-                    thread::sleep(Duration::from_millis(100));
                 };
+                *holder.lock().unwrap() = None;
                 let _ = out.join();
                 let _ = err.join();
-                *holder.lock().unwrap() = None;
+                let status = wait_result?;
                 if status.success() {
                     Ok(())
                 } else {
@@ -326,6 +445,7 @@ impl Studio {
         let cancel = Arc::new(AtomicBool::new(false));
         self.synthesis_cancel = Some(cancel.clone());
         self.audio = None;
+        self.guesses.clear();
         self.effects.clear();
         self.playback.stop();
         let tx = self.tx.clone();
@@ -337,7 +457,38 @@ impl Studio {
         let test_voice = self.test_voice;
         let european_language = self.european_language;
         let speaker = self.speaker.clone();
-        let key = format!("{test_voice:?}:{path}:{reference_voice}:{reference_digest}");
+        let narration_mode = self.narration_mode;
+        let lexicon_path = self.lexicon_path.trim().to_string();
+        let lexicon_digest = if !lexicon_path.is_empty()
+            && matches!(
+                test_voice,
+                TestVoice::English | TestVoice::Inflect | TestVoice::Kitten
+            ) {
+            let p = Path::new(&lexicon_path);
+            let name = p.file_name().and_then(|n| n.to_str());
+            match name.and_then(|name| {
+                local_tts_core::integrity::hash_file(
+                    p.parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .unwrap_or(Path::new(".")),
+                    name,
+                )
+                .ok()
+            }) {
+                Some(digest) => digest,
+                None => {
+                    self.busy = false;
+                    self.synthesis_cancel = None;
+                    self.status = "Cannot read custom lexicon file".into();
+                    return;
+                }
+            }
+        } else {
+            String::new()
+        };
+        let key = format!(
+            "{test_voice:?}:{path}:{reference_voice}:{reference_digest}:{lexicon_path}:{lexicon_digest}"
+        );
         let text = self.text.clone();
         let phonemes = self.phonemes;
         let scale = self.scale;
@@ -345,56 +496,72 @@ impl Studio {
             let result = (|| -> Result<(), String> {
                 let mut cache = cache.lock().map_err(|e| e.to_string())?;
                 if cache.as_ref().is_none_or(|(loaded, _)| loaded != &key) {
-                    *cache = Some((
-                        key,
-                        match test_voice {
-                            TestVoice::MathStudent => Engine::MathStudent(
-                                local_tts_core::math_speech::MathStudent::load(Path::new(&path))
+                    let mut loaded_engine = match test_voice {
+                        TestVoice::MathStudent => Engine::MathStudent(
+                            local_tts_core::math_speech::MathStudent::load(Path::new(&path))
+                                .map_err(|e| e.to_string())?,
+                        ),
+                        TestVoice::Math => Engine::Math(
+                            local_tts_core::math_speech::MathVoice::load(Path::new(&path))?,
+                        ),
+                        TestVoice::Inflect | TestVoice::Kitten => Engine::Compact(Box::new(
+                            local_tts_core::compact_english::CompactEnglish::load(
+                                Path::new(&path),
+                                if test_voice == TestVoice::Inflect {
+                                    local_tts_core::compact_english::CompactKind::Inflect
+                                } else {
+                                    local_tts_core::compact_english::CompactKind::Kitten
+                                },
+                            )
+                            .map_err(|e| e.to_string())?,
+                        )),
+                        TestVoice::Design => Engine::QwenDesign(Box::new(
+                            local_tts_core::qwen_design::QwenDesign::load_cancellable(
+                                Path::new(&path),
+                                &cancel,
+                            )
+                            .map_err(|e| e.to_string())?,
+                        )),
+                        TestVoice::European => Engine::Chatterbox(Box::new(
+                            local_tts_core::chatterbox::Chatterbox::load_with_reference(
+                                Path::new(&path),
+                                (!reference_voice.trim().is_empty())
+                                    .then(|| Path::new(&reference_voice)),
+                            )
+                            .map_err(|e| e.to_string())?,
+                        )),
+                        TestVoice::Own => {
+                            Engine::Vits(Vits::load(Path::new(&path)).map_err(|e| e.to_string())?)
+                        }
+                        TestVoice::English => Engine::Kokoro(
+                            Kokoro::load(Path::new(&path)).map_err(|e| e.to_string())?,
+                        ),
+                        TestVoice::Russian => {
+                            Engine::Vosk(Vosk::load(Path::new(&path)).map_err(|e| e.to_string())?)
+                        }
+                        TestVoice::Ukrainian => {
+                            Engine::Piper(Piper::load(Path::new(&path)).map_err(|e| e.to_string())?)
+                        }
+                    };
+                    if !lexicon_path.is_empty() {
+                        let added = match &mut loaded_engine {
+                            Engine::Kokoro(v) => Some(
+                                v.add_lexicon(Path::new(&lexicon_path))
                                     .map_err(|e| e.to_string())?,
                             ),
-                            TestVoice::Math => Engine::Math(
-                                local_tts_core::math_speech::MathVoice::load(Path::new(&path))?,
+                            Engine::Compact(v) => Some(
+                                v.add_lexicon(Path::new(&lexicon_path))
+                                    .map_err(|e| e.to_string())?,
                             ),
-                            TestVoice::Inflect | TestVoice::Kitten => Engine::Compact(Box::new(
-                                local_tts_core::compact_english::CompactEnglish::load(
-                                    Path::new(&path),
-                                    if test_voice == TestVoice::Inflect {
-                                        local_tts_core::compact_english::CompactKind::Inflect
-                                    } else {
-                                        local_tts_core::compact_english::CompactKind::Kitten
-                                    },
-                                )
-                                .map_err(|e| e.to_string())?,
-                            )),
-                            TestVoice::Design => Engine::QwenDesign(Box::new(
-                                local_tts_core::qwen_design::QwenDesign::load_cancellable(
-                                    Path::new(&path),
-                                    &cancel,
-                                )
-                                .map_err(|e| e.to_string())?,
-                            )),
-                            TestVoice::European => Engine::Chatterbox(Box::new(
-                                local_tts_core::chatterbox::Chatterbox::load_with_reference(
-                                    Path::new(&path),
-                                    (!reference_voice.trim().is_empty())
-                                        .then(|| Path::new(&reference_voice)),
-                                )
-                                .map_err(|e| e.to_string())?,
-                            )),
-                            TestVoice::Own => Engine::Vits(
-                                Vits::load(Path::new(&path)).map_err(|e| e.to_string())?,
-                            ),
-                            TestVoice::English => Engine::Kokoro(
-                                Kokoro::load(Path::new(&path)).map_err(|e| e.to_string())?,
-                            ),
-                            TestVoice::Russian => Engine::Vosk(
-                                Vosk::load(Path::new(&path)).map_err(|e| e.to_string())?,
-                            ),
-                            TestVoice::Ukrainian => Engine::Piper(
-                                Piper::load(Path::new(&path)).map_err(|e| e.to_string())?,
-                            ),
-                        },
-                    ));
+                            _ => None,
+                        };
+                        if let Some(count) = added {
+                            let _ = tx.send(Event::Log(format!(
+                                "Loaded {count} lexicon entries from {lexicon_path}"
+                            )));
+                        }
+                    }
+                    *cache = Some((key, loaded_engine));
                 }
                 let engine = &mut cache.as_mut().unwrap().1;
                 if let Engine::Chatterbox(model) = engine {
@@ -402,20 +569,29 @@ impl Studio {
                         .set_exaggeration(exaggeration)
                         .map_err(|e| e.to_string())?;
                 }
-                if let Engine::Kokoro(voice) = engine {
-                    let _ = tx.send(Event::Log(format!(
-                        "Kokoro variant: {}",
-                        voice.variant().label()
-                    )));
+                match engine {
+                    Engine::Kokoro(voice) => {
+                        voice
+                            .set_fallback(narration_mode)
+                            .map_err(|e| e.to_string())?;
+                        let _ = tx.send(Event::Log(format!(
+                            "Kokoro variant: {} • speaker: {speaker}",
+                            voice.variant().label()
+                        )));
+                    }
+                    Engine::Compact(voice) => {
+                        voice
+                            .set_fallback(narration_mode)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    _ => {}
                 }
                 let prepared = match engine {
-                    Engine::Kokoro(voice) if !phonemes => {
-                        let _ = tx.send(Event::Log(format!(
-                            "Phonemes: {}",
-                            voice.phonemize(&text).map_err(|e| e.to_string())?
-                        )));
-                        Some(local_tts_core::text::prepare(&text, Language::En)?)
-                    }
+                    Engine::Kokoro(_) if !phonemes => Some(if narration_mode {
+                        local_tts_core::english::narration_text(&text)?
+                    } else {
+                        local_tts_core::text::prepare(&text, Language::En)?
+                    }),
                     Engine::Vosk(voice) => {
                         voice.reload_pronunciations().map_err(|e| e.to_string())?;
                         Some(voice.prepare_text(&text).map_err(|e| e.to_string())?)
@@ -496,28 +672,52 @@ impl Studio {
                     }
                     Engine::Kokoro(engine) if phonemes => {
                         local_tts_core::paragraph::check_cancel(&cancel)?;
-                        let audio = engine.synthesize_phonemes(&text, scale);
+                        let audio = engine.synthesize_phonemes_as(&speaker, &text, scale);
                         local_tts_core::paragraph::check_cancel(&cancel)?;
                         audio
                     }
-                    Engine::Kokoro(engine) => {
-                        let phones = engine.phonemize(&text).map_err(|e| e.to_string())?;
-                        let _ = tx.send(Event::Log(format!("Pronunciation: {phones}")));
-                        engine.synthesize_cancellable(
-                            &SynthesisRequest {
-                                text: &text,
-                                language: Language::En,
-                                speaker: "af_heart",
-                                duration_scale: scale,
-                            },
-                            &cancel,
-                        )
-                    }
+                    Engine::Kokoro(engine) => engine.synthesize_cancellable(
+                        &SynthesisRequest {
+                            text: &text,
+                            language: Language::En,
+                            speaker: &speaker,
+                            duration_scale: scale,
+                        },
+                        &cancel,
+                    ),
                 }
                 .map_err(|e| e.to_string())?;
-                let duration = audio.samples.len() as f64 / audio.sample_rate as f64;
+                let guesses = match engine {
+                    Engine::Kokoro(v) => v.take_guesses(),
+                    Engine::Compact(v) => v.take_guesses(),
+                    _ => Vec::new(),
+                };
+                if !guesses.is_empty() {
+                    for g in &guesses {
+                        let note = if g.unsure() {
+                            ", unsure: check by ear"
+                        } else {
+                            ""
+                        };
+                        let _ = tx.send(Event::Log(format!(
+                            "Guessed ({}{note}): {}  {}",
+                            g.method,
+                            g.word.to_uppercase(),
+                            g.arpabet
+                        )));
+                    }
+                    let _ = tx.send(Event::Guesses(guesses));
+                }
+                let duration = audio.samples.len() as f64 / audio.sample_rate.max(1) as f64;
                 let elapsed = start.elapsed().as_secs_f64();
-                let _ = tx.send(Event::Log(format!("{duration:.2}s audio generated in {elapsed:.2}s; RTF {:.3} (model load excluded)", elapsed / duration)));
+                let rtf = if duration > 0.0 {
+                    elapsed / duration
+                } else {
+                    0.0
+                };
+                let _ = tx.send(Event::Log(format!(
+                    "{duration:.2}s audio generated in {elapsed:.2}s; RTF {rtf:.3} (model load excluded)"
+                )));
                 let _ = tx.send(Event::Audio(audio));
                 Ok(())
             })();
@@ -578,7 +778,7 @@ impl Studio {
     }
     fn play(&mut self) {
         if let Some(audio) = &self.audio {
-            self.playback.play(audio.as_ref().clone());
+            self.playback.play(audio.clone());
             self.status =
                 "Starting playback… audio-device initialization runs in the background".into();
         }
@@ -602,9 +802,9 @@ impl Studio {
             let _ = tx.send(Event::Done(result));
         });
     }
-    fn preview_audio(&mut self, audio: Audio) {
+    fn preview_audio(&mut self, audio: Arc<Audio>) {
         self.effects.clear();
-        self.audio = Some(Arc::new(audio));
+        self.audio = Some(audio);
         self.play();
     }
 }
@@ -657,15 +857,18 @@ impl eframe::App for Studio {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::Log(line) => {
-                    self.logs.push(line);
+                    self.logs.push_back(line);
                     if self.logs.len() > 1000 {
-                        self.logs.remove(0);
+                        self.logs.pop_front();
                     }
                 }
                 Event::Audio(audio) => {
                     let audio = Arc::new(audio);
                     self.effects.set_original(audio.clone());
                     self.audio = Some(audio);
+                }
+                Event::Guesses(guesses) => {
+                    self.guesses = guesses;
                 }
                 Event::Effects(revision, settings, audio, stats) => {
                     if self
@@ -701,6 +904,9 @@ impl eframe::App for Studio {
                 Event::Done(result) => {
                     self.synthesis_cancel = None;
                     self.busy = false;
+                    self.kokoro_installed_cache = None;
+                    self.math_info_cache = None;
+                    self.train_bases_cache = None;
                     self.status = match result {
                         Ok(()) => "Completed".into(),
                         Err(e) if e == "synthesis cancelled" => "Synthesis cancelled".into(),
@@ -724,7 +930,7 @@ impl eframe::App for Studio {
             ui.separator();
             ui.add_enabled_ui(!self.busy, |ui| match self.tab {
                 Tab::Dataset => {
-                    egui::ScrollArea::vertical().id_salt("dataset-editor").max_height(ui.available_height()).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("dataset-editor").max_height((ui.available_height()-36.0).max(180.0)).show(ui, |ui| {
                         match self.editor.ui(ui, ctx) {
                             Some(collection_ui::Action::Play(audio)) => { self.preview_audio(audio); }
                             Some(collection_ui::Action::Train(path)) => { self.dataset = path.display().to_string(); self.tab = Tab::Train; }
@@ -736,18 +942,46 @@ impl eframe::App for Studio {
                     egui::ScrollArea::vertical().id_salt("test-controls").max_height((ui.available_height()-100.0).max(180.0)).show(ui, |ui| {
                     let previous = self.test_voice;
                     egui::ComboBox::from_label("Voice model").selected_text(self.test_voice.label()).show_ui(ui, |ui| {
-                        for choice in [TestVoice::MathStudent, TestVoice::Math, TestVoice::Inflect, TestVoice::Kitten, TestVoice::English, TestVoice::Russian, TestVoice::Ukrainian, TestVoice::European, TestVoice::Design, TestVoice::Own] { ui.selectable_value(&mut self.test_voice, choice, choice.label()); }
+                        for choice in [
+                            TestVoice::English,
+                            TestVoice::Russian,
+                            TestVoice::Ukrainian,
+                            TestVoice::European,
+                            TestVoice::Own,
+                            TestVoice::Design,
+                            TestVoice::Kitten,
+                            TestVoice::Inflect,
+                            TestVoice::Math,
+                            TestVoice::MathStudent,
+                        ] {
+                            ui.selectable_value(&mut self.test_voice, choice, choice.label());
+                        }
                     });
                     if previous != self.test_voice {
                         self.voice = match self.test_voice { TestVoice::MathStudent => self.root.join("checkpoints/math-pretrained-int8-en-v1"), TestVoice::Math => self.root.join("voices/math-en-v1"), TestVoice::Inflect => self.root.join("voices/inflect-nano-en"), TestVoice::Kitten => self.root.join("voices/kitten-nano-en"), TestVoice::Design => self.root.join("voices/qwen-voice-design"), TestVoice::English => self.root.join("voices").join(self.kokoro_variant.folder()), TestVoice::Ukrainian => self.root.join("voices/piper-uk"), TestVoice::Russian => self.root.join("voices/vosk-ru"), TestVoice::European => self.root.join("voices/chatterbox-multilingual"), TestVoice::Own => Path::new(&self.output).join("voice") }.display().to_string();
                         self.reference_voice.clear();
                         if self.test_voice == TestVoice::Design { self.european_language = Language::En; }
-                        self.text = match self.test_voice { TestVoice::MathStudent => "12 + 225 = 237", TestVoice::Math => "12 + 225 = 237", TestVoice::Inflect | TestVoice::Kitten => "Hello world. This is a compact English voice.", TestVoice::Design => "Hello, this is a designed voice.", TestVoice::English => "Hello world. This is a local speech test.", TestVoice::Ukrainian => "Приві́т, сві́те! Це украї́нська мо́ва.", TestVoice::Russian => "Привет, мир! Это русский голос.", TestVoice::European => "Bonjour, le soleil entre par la fenêtre.", TestVoice::Own => "" }.into();
-                        if self.test_voice==TestVoice::European {
-                            self.text=local_tts_core::prompts::PromptList::starter(self.european_language).lines[0].clone();
+                        let sample: String = match self.test_voice {
+                            TestVoice::MathStudent | TestVoice::Math => "12 + 225 = 237".into(),
+                            TestVoice::Inflect | TestVoice::Kitten => "Hello world. This is a compact English voice.".into(),
+                            TestVoice::Design => "Hello, this is a designed voice.".into(),
+                            TestVoice::English => "Hello world. This is a local speech test.".into(),
+                            TestVoice::Ukrainian => "Приві́т, сві́те! Це украї́нська мо́ва.".into(),
+                            TestVoice::Russian => "Привет, мир! Это русский голос.".into(),
+                            TestVoice::European => local_tts_core::prompts::PromptList::starter(self.european_language).lines[0].clone(),
+                            TestVoice::Own => String::new(),
+                        };
+                        if !sample.is_empty() {
+                            self.set_sample_text_if_default(sample);
                         }
-                        self.speaker = match self.test_voice { TestVoice::Russian => "F03", TestVoice::MathStudent | TestVoice::Math | TestVoice::Inflect | TestVoice::Kitten => "default", _ => "lada" }.into();
-                        self.audio = None; self.effects.clear(); self.playback.stop(); self.status = "Ready".into(); self.logs.clear();
+                        self.speaker = match self.test_voice {
+                            TestVoice::English => local_tts_core::kokoro::DEFAULT_VOICE,
+                            TestVoice::Russian => "F03",
+                            TestVoice::Ukrainian => "lada",
+                            TestVoice::MathStudent | TestVoice::Math | TestVoice::Inflect | TestVoice::Kitten => "default",
+                            _ => "default",
+                        }.into();
+                        self.audio = None; self.guesses.clear(); self.effects.clear(); self.playback.stop(); self.status = "Ready".into(); self.logs.clear();
                     }
                     path_field(ui, "Voice folder", &mut self.voice, None);
                     match self.test_voice {
@@ -774,15 +1008,33 @@ impl eframe::App for Studio {
                             });
                             if previous_variant != self.kokoro_variant {
                                 self.voice = self.root.join("voices").join(self.kokoro_variant.folder()).display().to_string();
-                                self.audio = None; self.effects.clear(); self.playback.stop(); self.status = "Ready".into(); self.logs.clear();
+                                self.kokoro_installed_cache = None;
+                                self.audio = None; self.guesses.clear(); self.effects.clear(); self.playback.stop(); self.status = "Ready".into(); self.logs.clear();
                             }
-                            ui.label("Kokoro • af_heart • CPU • 24 kHz");
+                            let installed = self.kokoro_installed().clone();
+                            let voices = local_tts_core::kokoro::voices();
+                            let selected_label = voices
+                                .iter()
+                                .find(|v| v.name == self.speaker)
+                                .map(|v| format!("{} ({}, {}, grade {})", v.name, v.accent.to_uppercase(), v.gender, v.grade))
+                                .unwrap_or_else(|| self.speaker.clone());
+                            egui::ComboBox::from_label("Kokoro voice").selected_text(selected_label).show_ui(ui, |ui| {
+                                for v in &voices {
+                                    let suffix = if installed.contains(&v.name) { "" } else { " [not installed]" };
+                                    let label = format!("{} ({}, {}, grade {}){suffix}", v.name, v.accent.to_uppercase(), v.gender, v.grade);
+                                    ui.selectable_value(&mut self.speaker, v.name.clone(), label);
+                                }
+                            });
+                            ui.label(format!("Kokoro • {} • CPU • 24 kHz • {} of {} voices installed", self.speaker, installed.len(), voices.len()));
                             if ui.button("Download English model").clicked() {
                                 let mut command = Command::new(&self.python); command.arg(self.root.join("scripts/download_english.py")).arg(self.kokoro_variant.id());
                                 self.process(command, "Downloading English assets…");
                             }
-                            ui.checkbox(&mut self.phonemes, "Input is Kokoro phonemes");
-                            ui.label("Text supports ISO dates, times, units, prices, percentages and ordinals.");
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.narration_mode, "Narration mode (expand dates/money/URLs & guess unknown names)");
+                                ui.checkbox(&mut self.phonemes, "Input is Kokoro phonemes");
+                            });
+                            path_field(ui, "Optional custom CMU lexicon (.dict)", &mut self.lexicon_path, Some("dict"));
                         }
                         TestVoice::Ukrainian => {
                             ui.label("Ukrainian • CPU • 22.05 kHz");
@@ -811,7 +1063,8 @@ impl eframe::App for Studio {
                                 }
                             });
                             if previous_language!=self.european_language {
-                                self.text=local_tts_core::prompts::PromptList::starter(self.european_language).lines[0].clone();
+                                let sample = local_tts_core::prompts::PromptList::starter(self.european_language).lines[0].clone();
+                                self.set_sample_text_if_default(sample);
                                 self.audio=None;self.effects.clear();self.playback.stop();self.logs.clear();
                             }
                             ui.label("Chatterbox • CPU • 24 kHz • approximately 1.56 GB download");
@@ -820,9 +1073,10 @@ impl eframe::App for Studio {
                                 self.reference_voice = selection.reference.display().to_string();
                                 self.exaggeration = selection.profile.exaggeration;
                                 self.european_language = selection.profile.language;
-                                self.text = local_tts_core::prompts::PromptList::starter(self.european_language).lines[0].clone();
+                                let sample = local_tts_core::prompts::PromptList::starter(self.european_language).lines[0].clone();
+                                self.set_sample_text_if_default(sample);
                                 self.audio = None; self.effects.clear(); self.playback.stop();
-                                *self.engine.lock().unwrap() = None;
+                                self.clear_engine_async();
                             }
 
                             if let Some(action) = self.reference_editor.ui(ui) {
@@ -834,8 +1088,8 @@ impl eframe::App for Studio {
                             path_field(ui, "Optional speaker reference (mono 24 kHz WAV, up to 30 s)", &mut self.reference_voice, Some("wav"));
                             if ui.button("Use default voice").clicked() { self.reference_voice.clear(); }
                             if old_reference != self.reference_voice {
+                                // Engine cache key includes reference path+digest, so generate() reloads off-thread.
                                 self.audio = None; self.effects.clear(); self.playback.stop();
-                                *self.engine.lock().unwrap() = None;
                             }
                             ui.label("Use a clean speech recording, ideally 5–15 seconds. Mono 24 kHz WAV is required. English and Russian cloning are available; Ukrainian is unsupported by this model.");
                             ui.label("The recording is encoded when the model loads. Clear it to use the packaged default voice.");
@@ -849,57 +1103,39 @@ impl eframe::App for Studio {
                             }
                         }
                         TestVoice::MathStudent => {
-                            let bytes: u64 = ["model.onnx", "encoder.onnx", "latent.onnx", "decoder.onnx"].iter().filter_map(|name| std::fs::metadata(PathBuf::from(&self.voice).join(name)).ok()).map(|m| m.len()).sum();
-                            let size = if bytes > 0 {format!("{:.2} MB graphs", bytes as f64 / 1_000_000.0)} else {"model not found".into()};
+                            let info = self.math_folder_info();
+                            let size = info.size_label.clone();
+                            let has_sequence = info.has_sequence;
+                            let has_neural = info.has_neural;
                             ui.label(format!("Experimental neural arithmetic voice • 22.05 kHz • {size}"));
-                            if ui.button("Russian continuous student v6 (experimental, 9.51 MB)").clicked() {
-                                self.voice=self.root.join("checkpoints/math-sequence-ru-native-v6").display().to_string();
-                            }
-                            if ui.button("Russian timing-focused student v7 (experimental)").clicked() {
-                                self.voice=self.root.join("checkpoints/math-sequence-ru-native-v7").display().to_string();
-                            }
-                            if ui.button("Ukrainian continuous student v10 (experimental)").clicked() {
-                                self.voice=self.root.join("checkpoints/math-sequence-uk-native-v10").display().to_string();
-                            }
-                            if ui.button("Ukrainian continuous student v11 (experimental)").clicked() {
-                                self.voice=self.root.join("checkpoints/math-sequence-uk-native-v11").display().to_string();
-                            }
-                            if PathBuf::from(&self.voice).join("sequence.json").exists() { ui.label("Continuous speech student: numeric accuracy and listening approval pending."); }
-                            if PathBuf::from(&self.voice).join("arithmetic-neural.json").exists() {
-                                ui.label("Numbers-only candidate: word joins and naturalness await listening.");
-                            }
-                            ui.horizontal(|ui| {
-                                if ui.button("Compact numbers-only (9.96 MB package)").clicked() {
-                                    self.voice=self.root.join("checkpoints/math-latent-hundreds-en-v4").display().to_string();
-                                }
-                                if ui.button("Quality baseline (29.6 MB model)").clicked() {
-                                    self.voice=self.root.join("checkpoints/math-pretrained-int8-en-v1").display().to_string();
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                for (label, folder) in [("Russian numeric candidate", "math-latent-ru-q4-v1"), ("Ukrainian numeric candidate", "math-latent-uk-q8-v1")] {
-                                    if ui.button(label).clicked() { self.voice=self.root.join("checkpoints").join(folder).display().to_string(); }
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                for (label, folder) in [("Russian contextual candidate", "math-latent-ru-context-q4-v2"), ("Ukrainian contextual candidate", "math-latent-uk-context-q8-v2")] {
-                                    if ui.button(label).clicked() { self.voice=self.root.join("checkpoints").join(folder).display().to_string(); }
-                                }
-                            });
+                            if has_sequence { ui.label("Continuous speech student: numeric accuracy and listening approval pending."); }
+                            if has_neural { ui.label("Numbers-only candidate: word joins and naturalness await listening."); }
                             if self.voice.contains("math-latent-ru-context-") || self.voice.contains("math-latent-uk-context-") { ui.label("Diagnostic contextual candidate: recognition regressions detected; compare with the source voice before use."); }
-                            ui.horizontal(|ui| {
-                                for (label, folder) in [("Russian separate-word diagnostic", "math-latent-ru-per-entry-q4-v3"), ("Ukrainian separate-word diagnostic", "math-latent-uk-per-entry-q8-v3")] {
-                                    if ui.button(label).clicked() { self.voice=self.root.join("checkpoints").join(folder).display().to_string(); }
-                                }
-                            });
                             if self.voice.contains("math-latent-ru-per-entry-") || self.voice.contains("math-latent-uk-per-entry-") { ui.label("Diagnostic separate-word decoding: numeric accuracy and naturalness are unverified."); }
-                            ui.horizontal(|ui| {
-                                for (label, folder) in [("Russian double-zero (rejected quality)", "math-latent-ru-double-zero-q4-v4"), ("Ukrainian double-zero diagnostic", "math-latent-uk-double-zero-q8-v4")] {
-                                    if ui.button(label).clicked() { self.voice=self.root.join("checkpoints").join(folder).display().to_string(); }
-                                }
-                            });
                             if self.voice.contains("math-latent-ru-double-zero-") { ui.label("Rejected by listening: robotic/unclear. Retained only for regression comparison."); }
                             if self.voice.contains("double-zero-") { ui.label("Diagnostic double-zero phrases: broader decimal accuracy remains unresolved; Ukrainian recognition regressed."); }
+                            egui::CollapsingHeader::new("Diagnostic checkpoints").show(ui, |ui| {
+                                for (label, folder) in [
+                                    ("Quality baseline (29.6 MB model)", "math-pretrained-int8-en-v1"),
+                                    ("Compact numbers-only (9.96 MB package)", "math-latent-hundreds-en-v4"),
+                                    ("Russian continuous student v6 (9.51 MB)", "math-sequence-ru-native-v6"),
+                                    ("Russian timing-focused student v7", "math-sequence-ru-native-v7"),
+                                    ("Ukrainian continuous student v10", "math-sequence-uk-native-v10"),
+                                    ("Ukrainian continuous student v11", "math-sequence-uk-native-v11"),
+                                    ("Russian numeric candidate", "math-latent-ru-q4-v1"),
+                                    ("Ukrainian numeric candidate", "math-latent-uk-q8-v1"),
+                                    ("Russian contextual candidate", "math-latent-ru-context-q4-v2"),
+                                    ("Ukrainian contextual candidate", "math-latent-uk-context-q8-v2"),
+                                    ("Russian separate-word diagnostic", "math-latent-ru-per-entry-q4-v3"),
+                                    ("Ukrainian separate-word diagnostic", "math-latent-uk-per-entry-q8-v3"),
+                                    ("Russian double-zero (rejected quality)", "math-latent-ru-double-zero-q4-v4"),
+                                    ("Ukrainian double-zero diagnostic", "math-latent-uk-double-zero-q8-v4"),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        self.voice = self.root.join("checkpoints").join(folder).display().to_string();
+                                    }
+                                }
+                            });
                             ui.label("Enter numbers and + − × ÷ = or parentheses. Decimals use a dot; arithmetic is read as written.");
                             if ui.button("Use arithmetic example").clicked() {self.text="12 + 225 = 237".into();}
                         }
@@ -911,7 +1147,8 @@ impl eframe::App for Studio {
                         }
                         TestVoice::Inflect | TestVoice::Kitten => {
                             ui.label("Experimental compact English • native CPU • 24 kHz • BSD dictionary frontend; not validated against Apple voices.");
-                            ui.label("Text supports ISO dates, times, units, prices, percentages and ordinals. Open Pronunciation preview to inspect the spoken words.");
+                            ui.checkbox(&mut self.narration_mode, "Narration mode (expand dates/money/URLs & guess unknown names)");
+                            path_field(ui, "Optional custom CMU lexicon (.dict)", &mut self.lexicon_path, Some("dict"));
                             if self.test_voice==TestVoice::Kitten { egui::ComboBox::from_label("Kitten voice").selected_text(&self.speaker).show_ui(ui,|ui| {for name in ["default","Bella","Jasper","Luna","Bruno","Rosie","Hugo","Kiki","Leo"] {ui.selectable_value(&mut self.speaker,name.into(),name);}}); }
                             if ui.button("Download compact English model").clicked() {let mut command=Command::new(&self.python);command.arg(self.root.join("scripts/download_compact_english.py")).arg(if self.test_voice==TestVoice::Inflect {"inflect"} else {"kitten"}).arg("--output").arg(&self.voice);self.process(command,"Downloading pinned compact model…");}
                         }
@@ -922,13 +1159,25 @@ impl eframe::App for Studio {
                         self.pronunciation_editor.ui(ui);
                     }
                     ui.add(egui::TextEdit::multiline(&mut self.text).desired_rows(5).desired_width(f32::INFINITY));
+                    if !self.guesses.is_empty() {
+                        egui::CollapsingHeader::new(format!("Guessed pronunciations ({})", self.guesses.len())).default_open(true).show(ui, |ui| {
+                            for g in &self.guesses {
+                                let line = format!("{}  {}  ({})", g.word.to_uppercase(), g.arpabet, g.method);
+                                if g.unsure() {
+                                    ui.colored_label(egui::Color32::YELLOW, format!("{line} — unsure, check by ear"));
+                                } else {
+                                    ui.monospace(line);
+                                }
+                            }
+                        });
+                    }
                     if matches!(self.test_voice, TestVoice::Math | TestVoice::MathStudent) {
                         egui::CollapsingHeader::new("Arithmetic pronunciation preview").show(ui, |ui| {
                             let language = if self.test_voice == TestVoice::MathStudent {
-                                std::fs::read(PathBuf::from(&self.voice).join("sequence.json")).or_else(|_| std::fs::read(PathBuf::from(&self.voice).join("arithmetic-neural.json"))).ok()
-                                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                                    .and_then(|v| match v["language"].as_str() {Some("ru")=>Some(Language::Ru),Some("uk")=>Some(Language::Uk),_=>None}).unwrap_or(Language::En)
-                            } else {Language::En};
+                                self.math_folder_info().language
+                            } else {
+                                Language::En
+                            };
                             match local_tts_core::math_speech::words_for_language(&self.text, language) {
                                 Ok(words) => {ui.label(words.join(" "));},
                                 Err(error) => {ui.colored_label(egui::Color32::LIGHT_RED,error);}
@@ -937,17 +1186,30 @@ impl eframe::App for Studio {
                     }
                     if matches!(self.test_voice, TestVoice::Russian | TestVoice::Ukrainian) || (matches!(self.test_voice, TestVoice::English) && !self.phonemes) || matches!(self.test_voice, TestVoice::Inflect | TestVoice::Kitten) {
                         egui::CollapsingHeader::new("Pronunciation preview").show(ui, |ui| {
-                            let prepared = if matches!(self.test_voice, TestVoice::English | TestVoice::Inflect | TestVoice::Kitten) {
-                                local_tts_core::text::prepare(&self.text, Language::En)
-                            } else { self.pronunciation_editor.prepare(&self.text) };
+                            let is_en = matches!(self.test_voice, TestVoice::English | TestVoice::Inflect | TestVoice::Kitten);
+                            let cache_key = (format!("{:?}", self.test_voice), self.narration_mode, is_en, self.text.clone());
+                            let prepared = if is_en {
+                                if self.preview_cache.as_ref().is_none_or(|(k, _)| k != &cache_key) {
+                                    let computed = if self.narration_mode {
+                                        local_tts_core::english::narration_text(&self.text)
+                                    } else {
+                                        local_tts_core::text::prepare(&self.text, Language::En)
+                                    };
+                                    self.preview_cache = Some((cache_key, computed));
+                                }
+                                self.preview_cache.as_ref().unwrap().1.clone()
+                            } else {
+                                self.pronunciation_editor.prepare(&self.text)
+                            };
                             match prepared {
                                 Ok(text) => { egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| { ui.label(text); }); }
                                 Err(error) => { ui.colored_label(egui::Color32::LIGHT_RED, error); }
                             }
-                            if matches!(self.test_voice, TestVoice::English | TestVoice::Inflect | TestVoice::Kitten) {
-                                ui.label("English example: On 2026-10-03 at 12:30, Dr. Smith paid $5.20 for 2.5 kg. It was 5% off on the 21st day.");
-                                if ui.button("Use English numeric example").clicked() { self.text = "On 2026-10-03 at 12:30, Dr. Smith paid $5.20 for 2.5 kg. It was 5% off on the 21st day.".into(); }
-                                ui.label("English dates use YYYY-MM-DD and decimals use a dot. Context choices appear in generated phonemes. Ambiguous notation needs a spoken spelling.");
+                            if is_en {
+                                ui.label("Narration example: On Jan. 5, 2024 at 3:19 p.m. ET, save $49.99 (30% off) and export 2.5x faster at https://promoshot.app/docs.");
+                                if ui.button("Use English narration example").clicked() {
+                                    self.text = "On Jan. 5, 2024 at 3:19 p.m. ET, save $49.99 (30% off) and export 2.5x faster at https://promoshot.app/docs.".into();
+                                }
                             } else {
                                 ui.label("Examples: 2026-10-03, 03.10.2026, 12:30, 2,5 кг, 5%. Ambiguous dates and unsupported notation need a spoken spelling.");
                                 ui.label("Accent marks show stress. Quantity agreement is nominative; surrounding case is not predicted. Phrase cues cover a few homographs, not arbitrary words.");
@@ -983,36 +1245,42 @@ impl eframe::App for Studio {
                             ui.label("Use a project checkpoint in the same language, or import one of the bases below. ONNX files are inference-only.");
                             ui.label("Public fine-tuning bases are available for all ten languages below. Chatterbox is currently inference-only.");
                             ui.horizontal(|ui| {
-                                let base = self.root.join("voices/vits-ljs-base/base.pt");
-                                if ui.add_enabled(!base.exists(), egui::Button::new("Download / import English base")).clicked() {
+                                let rel = "voices/vits-ljs-base/base.pt";
+                                let exists = self.base_exists_cached(rel);
+                                let base = self.root.join(rel);
+                                if ui.add_enabled(!exists, egui::Button::new("Download / import English base")).clicked() {
                                     let mut command = Command::new(&self.python);
                                     command.arg(self.root.join("scripts/prepare_english_base.py"));
                                     self.process(command, "Acquiring and importing English training base…");
                                 }
-                                if ui.add_enabled(base.exists(), egui::Button::new("Use English base")).clicked() {
+                                if ui.add_enabled(exists, egui::Button::new("Use English base")).clicked() {
                                     self.base_checkpoint = base.display().to_string();
                                     self.from_scratch = false;
                                     self.status = "English base selected; use 22050 Hz English recordings".into();
                                 }
                             });
                             ui.horizontal(|ui| {
-                                let base=self.root.join("voices/vits-piper-uk-base/base.pt");
-                                if ui.add_enabled(!base.exists(),egui::Button::new("Download / import Ukrainian base")).clicked() {
+                                let rel = "voices/vits-piper-uk-base/base.pt";
+                                let exists = self.base_exists_cached(rel);
+                                let base = self.root.join(rel);
+                                if ui.add_enabled(!exists, egui::Button::new("Download / import Ukrainian base")).clicked() {
                                     let mut command=Command::new(&self.python);command.arg(self.root.join("scripts/prepare_ukrainian_base.py"));
                                     self.process(command,"Acquiring and importing Ukrainian training base…");
                                 }
-                                if ui.add_enabled(base.exists(),egui::Button::new("Use Ukrainian base")).clicked() {
+                                if ui.add_enabled(exists, egui::Button::new("Use Ukrainian base")).clicked() {
                                     self.base_checkpoint=base.display().to_string();self.from_scratch=false;
                                     self.status="Ukrainian base selected; use 22050 Hz Ukrainian recordings".into();
                                 }
                             });
                             ui.horizontal(|ui| {
-                                let base=self.root.join("voices/vits-vosk-ru-base/base.pt");
-                                if ui.add_enabled(!base.exists(),egui::Button::new("Download / import Russian base")).clicked() {
+                                let rel = "voices/vits-vosk-ru-base/base.pt";
+                                let exists = self.base_exists_cached(rel);
+                                let base = self.root.join(rel);
+                                if ui.add_enabled(!exists, egui::Button::new("Download / import Russian base")).clicked() {
                                     let mut command=Command::new(&self.python);command.arg(self.root.join("scripts/prepare_russian_base.py"));
                                     self.process(command,"Acquiring and importing Russian training base…");
                                 }
-                                if ui.add_enabled(base.exists(),egui::Button::new("Use Russian base")).clicked() {
+                                if ui.add_enabled(exists, egui::Button::new("Use Russian base")).clicked() {
                                     self.base_checkpoint=base.display().to_string();self.from_scratch=false;
                                     self.status="Russian base selected; use 22050 Hz Russian recordings".into();
                                 }
@@ -1020,14 +1288,16 @@ impl eframe::App for Studio {
                             for (code, label) in [("de", "German"), ("es", "Spanish"), ("fr", "French"), ("it", "Italian"), ("pt", "Portuguese"), ("pl", "Polish"), ("nl", "Dutch")] {
                                 let css10 = matches!(code, "de" | "es");
                                 let family = if css10 { "css10" } else { "neon" };
+                                let rel = format!("voices/vits-{family}-{code}-base/base.pt");
+                                let exists = self.base_exists_cached(&rel);
                                 ui.horizontal(|ui| {
-                                    let base = self.root.join(format!("voices/vits-{family}-{code}-base/base.pt"));
-                                    if ui.add_enabled(!base.exists(), egui::Button::new(format!("Download / import {label} base"))).clicked() {
+                                    let base = self.root.join(&rel);
+                                    if ui.add_enabled(!exists, egui::Button::new(format!("Download / import {label} base"))).clicked() {
                                         let mut command = Command::new(&self.python);
                                         command.arg(self.root.join(if css10 { "scripts/prepare_css10_base.py" } else { "scripts/prepare_european_base.py" })).arg(code);
                                         self.process(command, &format!("Acquiring and importing {label} training base…"));
                                     }
-                                    if ui.add_enabled(base.exists(), egui::Button::new(format!("Use {label} base"))).clicked() {
+                                    if ui.add_enabled(exists, egui::Button::new(format!("Use {label} base"))).clicked() {
                                         self.base_checkpoint = base.display().to_string();
                                         self.from_scratch = false;
                                         self.status = format!("{label} base selected; use 22050 Hz {label} recordings");
@@ -1068,7 +1338,7 @@ impl eframe::App for Studio {
                         if ui.button("Start training").clicked() { self.train(); }
                         if ui.button("Listen to training preview").clicked() {
                             let path = Path::new(&self.output).join("preview.wav");
-                            match read_audio(&path) { Ok(audio) => { self.preview_audio(audio); }, Err(e) => self.status = e }
+                            match read_audio(&path) { Ok(audio) => { self.preview_audio(Arc::new(audio)); }, Err(e) => self.status = e }
                         }
                     });
                     ui.horizontal(|ui| {
@@ -1079,8 +1349,8 @@ impl eframe::App for Studio {
                         }
                         if ui.button("Evaluate before / after…").clicked() { self.evaluation.open=true; }
                         if ui.button("Test exported voice").clicked() {
-                            self.test_voice = TestVoice::Own; self.voice = Path::new(&self.output).join("voice").display().to_string(); self.tab = Tab::Test; self.audio = None; self.effects.clear();
-                            *self.engine.lock().unwrap() = None;
+                            self.test_voice = TestVoice::Own; self.voice = Path::new(&self.output).join("voice").display().to_string(); self.tab = Tab::Test; self.audio = None; self.effects.clear(); self.playback.stop();
+                            self.clear_engine_async();
                         }
                     });
                     });
@@ -1107,26 +1377,37 @@ impl eframe::App for Studio {
                         if let Some(sample)=self.evaluation.result.as_ref().and_then(|r|r.report.samples.first()) {self.text=sample.text.clone();}
                         self.scale=1.0;
                         self.audio=None;self.effects.clear();self.playback.stop();self.evaluation.open=false;
-                        *self.engine.lock().unwrap()=None;
+                        self.clear_engine_async();
                         self.status="Ready to test evaluated voice".into();
                     }
                     training_ui::Action::Keep {checkpoint,sha256,step} => {
                         self.begin("Saving evaluated checkpoint…");
                         let tx=self.tx.clone();
                         thread::spawn(move || {
-                            let destination=checkpoint.parent().unwrap_or(Path::new(".")).join("saved-checkpoints").join(format!("step-{step}-{}.pt",&sha256[..12]));
+                            let short: String = sha256.chars().take(12).collect();
+                            let destination=checkpoint.parent().unwrap_or(Path::new(".")).join("saved-checkpoints").join(format!("step-{step}-{short}.pt"));
                             let result=local_tts_core::training::snapshot_checkpoint(&checkpoint,&destination,&sha256);
                             if result.is_ok() {let _=tx.send(Event::Log(format!("Saved evaluated checkpoint: {}",destination.display())));}
                             let _=tx.send(Event::Done(result));
                         });
                     }
                     training_ui::Action::Play(root,file) => match local_tts_core::evaluation::read_audio(&root,&file) {
-                        Ok(audio) => {self.preview_audio(audio);},
+                        Ok(audio) => {self.preview_audio(Arc::new(audio));},
                         Err(e) => self.status=format!("Comparison playback failed: {e}"),
                     },
                 }
             }
-            if self.tab == Tab::Dataset { return; }
+            if self.tab == Tab::Dataset {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Stop playback").clicked() {
+                        self.playback.stop();
+                        self.status = "Playback stopped".into();
+                    }
+                    ui.label(&self.status);
+                });
+                return;
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 if let Some(cancel) = &self.synthesis_cancel && ui.button("Cancel synthesis").clicked() {

@@ -5,11 +5,21 @@ use local_tts_core::{
     collection::Collection,
     dataset::{self, Split},
 };
-use std::{path::PathBuf, sync::mpsc, thread, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
 
 pub enum Action {
-    Play(Audio),
+    Play(Arc<Audio>),
     Train(PathBuf),
+}
+enum WorkEvent {
+    Clip(Result<Audio, String>),
+    PreviewClip(Result<Audio, String>),
+    Validated(String),
 }
 pub struct Editor {
     guide: crate::dataset_guide::Guide,
@@ -23,12 +33,14 @@ pub struct Editor {
     selected: Option<usize>,
     dirty: bool,
     clip: Option<Audio>,
+    peaks: Vec<f32>,
     trim_start: f64,
     trim_end: f64,
     recorder: Option<Recorder>,
+    mic_level: f32,
     pending: bool,
-    tx: mpsc::Sender<Result<Audio, String>>,
-    rx: mpsc::Receiver<Result<Audio, String>>,
+    tx: mpsc::Sender<WorkEvent>,
+    rx: mpsc::Receiver<WorkEvent>,
     pub status: String,
 }
 impl Editor {
@@ -46,9 +58,11 @@ impl Editor {
             selected: None,
             dirty: false,
             clip: None,
+            peaks: Vec::new(),
             trim_start: 0.0,
             trim_end: 0.0,
             recorder: None,
+            mic_level: 0.0,
             pending: false,
             tx,
             rx,
@@ -64,7 +78,9 @@ impl Editor {
     pub fn discard_dirty_flag(&mut self) {
         self.dirty = false;
         self.clip = None;
+        self.peaks.clear();
         self.recorder = None;
+        self.pending = false;
     }
     fn save(&mut self) {
         if let Some(collection) = self.collection.as_mut() {
@@ -100,42 +116,51 @@ impl Editor {
                 self.pending = true;
                 let tx = self.tx.clone();
                 thread::spawn(move || {
-                    let _ = tx.send(clips::resample(&audio, 22050));
+                    let _ = tx.send(WorkEvent::Clip(clips::resample(&audio, 22050)));
                 });
                 self.status = "Preparing recording…".into();
             }
             Err(e) => self.status = e,
         }
     }
-    fn poll(&mut self, ctx: &egui::Context) {
-        while let Ok(result) = self.rx.try_recv() {
+    fn poll(&mut self, ctx: &egui::Context) -> Option<Action> {
+        let mut action = None;
+        while let Ok(event) = self.rx.try_recv() {
             self.pending = false;
-            match result {
-                Ok(audio) => {
+            match event {
+                WorkEvent::Clip(Ok(audio)) => {
                     self.trim_start = 0.0;
                     self.trim_end = audio.samples.len() as f64 / f64::from(audio.sample_rate);
+                    self.peaks = compute_peaks(&audio.samples, 512);
                     self.clip = Some(audio);
                     self.status =
                         "Clip ready. Verify the transcript, trim, then add it to the dataset."
                             .into();
                 }
-                Err(e) => self.status = e,
+                WorkEvent::Clip(Err(e)) => self.status = e,
+                WorkEvent::PreviewClip(Ok(audio)) => {
+                    action = Some(Action::Play(Arc::new(audio)));
+                }
+                WorkEvent::PreviewClip(Err(e)) => self.status = format!("Cannot play clip: {e}"),
+                WorkEvent::Validated(summary) => self.status = summary,
             }
         }
         if let Some(recorder) = &self.recorder {
-            let (seconds, done) = recorder.progress();
+            let (seconds, done, level) = recorder.progress();
+            self.mic_level = level;
             self.status = format!("Recording {seconds:.1}s / 20s — {}", recorder.device);
             if done {
+                self.mic_level = 0.0;
                 self.convert_recording();
             }
         }
         if self.active() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        action
     }
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> Option<Action> {
-        self.poll(ctx);
-        let mut action = None;
+        let mut action = self.poll(ctx);
         let mut reload = false;
         self.guide.ui(
             ui,
@@ -143,8 +168,18 @@ impl Editor {
             self.dirty,
             self.clip.is_some() || self.active(),
         );
-        if self.recorder.is_some() && ui.button("Stop recording").clicked() {
-            self.convert_recording();
+        if self.recorder.is_some() {
+            ui.horizontal(|ui| {
+                if ui.button("Stop recording").clicked() {
+                    self.mic_level = 0.0;
+                    self.convert_recording();
+                }
+                ui.add(
+                    egui::ProgressBar::new(self.mic_level.clamp(0.0, 1.0))
+                        .desired_width(220.0)
+                        .text("Mic level"),
+                );
+            });
         }
         ui.add_enabled_ui(!self.active(), |ui| {
             ui.horizontal(|ui| {
@@ -186,7 +221,7 @@ impl Editor {
                 split_choice(ui, "new-clip-split", &mut self.split);
                 if ui.add_enabled(self.clip.is_none(), egui::Button::new("Import WAV…")).clicked() && let Some(path) = rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).pick_file() {
                     self.pending = true; self.status = "Importing/downmixing/resampling…".into(); let tx = self.tx.clone();
-                    thread::spawn(move || { let _ = tx.send(clips::import_wav(&path)); });
+                    thread::spawn(move || { let _ = tx.send(WorkEvent::Clip(clips::import_wav(&path))); });
                 }
                 if ui.add_enabled(self.clip.is_none() && !self.pending, egui::Button::new("Record microphone")).clicked() {
                     match Recorder::start() { Ok(recorder) => self.recorder = Some(recorder), Err(e) => self.status = e }
@@ -229,13 +264,19 @@ impl Editor {
             let mut added = false;
             if let Some(clip) = &self.clip {
                 let duration = clip.samples.len() as f64 / f64::from(clip.sample_rate);
-                waveform(ui, clip, self.trim_start, self.trim_end);
+                draw_waveform(ui, &self.peaks, duration, self.trim_start, self.trim_end);
                 ui.horizontal(|ui| {
-                    ui.label("Start (s)"); ui.add(egui::DragValue::new(&mut self.trim_start).range(0.0..=duration).speed(0.01));
-                    ui.label("End (s)"); ui.add(egui::DragValue::new(&mut self.trim_end).range(0.0..=duration).speed(0.01));
-                    ui.label(format!("Selected {:.2}s", self.trim_end - self.trim_start));
+                    ui.label("Start (s)");
+                    if ui.add(egui::DragValue::new(&mut self.trim_start).range(0.0..=duration).speed(0.01)).changed() && self.trim_start > self.trim_end {
+                        self.trim_end = self.trim_start;
+                    }
+                    ui.label("End (s)");
+                    if ui.add(egui::DragValue::new(&mut self.trim_end).range(0.0..=duration).speed(0.01)).changed() && self.trim_end < self.trim_start {
+                        self.trim_start = self.trim_end;
+                    }
+                    ui.label(format!("Selected {:.2}s", (self.trim_end - self.trim_start).max(0.0)));
                     if ui.button("Preview trim").clicked() {
-                        match clips::trim(clip, self.trim_start, self.trim_end) { Ok(audio) => action = Some(Action::Play(audio)), Err(e) => self.status = e }
+                        match clips::trim(clip, self.trim_start, self.trim_end) { Ok(audio) => action = Some(Action::Play(Arc::new(audio))), Err(e) => self.status = e }
                     }
                     if ui.button("Add clip").clicked() {
                         match clips::trim(clip, self.trim_start, self.trim_end).and_then(|audio| collection.add_clip(&audio, &self.transcript, &self.speaker, self.split)) {
@@ -245,18 +286,37 @@ impl Editor {
                 });
                 if ui.button("Discard current take").clicked() { added = true; }
             }
-            if added { self.clip = None; self.transcript.clear(); }
+            if added { self.clip = None; self.peaks.clear(); self.transcript.clear(); }
             ui.separator();
             egui::ScrollArea::vertical().id_salt("clips").max_height(130.0).show(ui, |ui| {
                 for (i, clip) in collection.data.utterances.iter().enumerate() {
                     if ui.selectable_label(self.selected == Some(i), format!("{} • {:?} • {}", clip.id, clip.split, clip.text)).clicked() { self.selected = Some(i); }
                 }
             });
+            let mut remove_index = None;
+            let collection_root = collection.root().to_path_buf();
             if let Some(index) = self.selected && let Some(clip) = collection.data.utterances.get_mut(index) {
+                let clip_audio = collection_root.join(&clip.audio);
                 ui.horizontal(|ui| {
-                    ui.label("Edit transcript"); if ui.add(egui::TextEdit::singleline(&mut clip.text).desired_width(450.0)).changed() { self.dirty = true; }
+                    ui.label("Edit transcript"); if ui.add(egui::TextEdit::singleline(&mut clip.text).desired_width(380.0)).changed() { self.dirty = true; }
                     let before = clip.split; split_choice(ui, "edit-clip-split", &mut clip.split); self.dirty |= before != clip.split;
+                    if ui.button("Play").clicked() {
+                        self.pending = true;
+                        let tx = self.tx.clone();
+                        thread::spawn(move || {
+                            let _ = tx.send(WorkEvent::PreviewClip(
+                                local_tts_core::read_wav(&clip_audio).map_err(|e| e.to_string()),
+                            ));
+                        });
+                    }
+                    if ui.button("Remove").clicked() { remove_index = Some(index); }
                 });
+            }
+            if let Some(index) = remove_index {
+                let removed = collection.data.utterances.remove(index);
+                self.selected = None;
+                self.dirty = true;
+                self.status = format!("Removed {} from manifest; Save edits to apply (WAV file retained on disk).", removed.id);
             }
             ui.horizontal(|ui| {
                 if ui.button("Assign held-out splits").clicked() {
@@ -265,10 +325,31 @@ impl Editor {
                 if ui.button("Check saved dataset").clicked() {
                     if self.dirty { self.status = "Save edits before checking.".into(); }
                     else {
-                        let report = dataset::validate(&collection.data, collection.root());
-                        self.status = format!("{:.1} minutes • {} errors • {} warnings", report.duration_seconds / 60.0, report.errors.len(), report.warnings.len());
-                        self.status.push_str(&format!("\n{}", report.statistics_text()));
-                        for problem in report.errors.iter().chain(report.warnings.iter()) { self.status.push_str(&format!("\n{problem}")); }
+                        let manifest = collection.manifest().to_path_buf();
+                        let root = collection.root().to_path_buf();
+                        self.pending = true;
+                        self.status = "Checking saved dataset…".into();
+                        let tx = self.tx.clone();
+                        thread::spawn(move || {
+                            let summary = match dataset::read(&manifest) {
+                                Ok(data) => {
+                                    let report = dataset::validate(&data, &root);
+                                    let mut text = format!(
+                                        "{:.1} minutes • {} errors • {} warnings\n{}",
+                                        report.duration_seconds / 60.0,
+                                        report.errors.len(),
+                                        report.warnings.len(),
+                                        report.statistics_text()
+                                    );
+                                    for problem in report.errors.iter().chain(report.warnings.iter()) {
+                                        text.push_str(&format!("\n{problem}"));
+                                    }
+                                    text
+                                }
+                                Err(e) => format!("Dataset check failed: {e}"),
+                            };
+                            let _ = tx.send(WorkEvent::Validated(summary));
+                        });
                     }
                 }
                 if ui.button("Use for training").clicked() {
@@ -304,36 +385,56 @@ fn split_choice(ui: &mut egui::Ui, id: &str, split: &mut Split) {
             ui.selectable_value(split, Split::Test, "Test");
         });
 }
-fn waveform(ui: &mut egui::Ui, audio: &Audio, start: f64, end: f64) {
+pub fn compute_peaks(samples: &[f32], bins: usize) -> Vec<f32> {
+    let bins = bins.max(1);
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    (0..bins)
+        .map(|x| {
+            let from = x * samples.len() / bins;
+            let to = ((x + 1) * samples.len() / bins)
+                .max(from + 1)
+                .min(samples.len());
+            samples[from..to]
+                .iter()
+                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+        })
+        .collect()
+}
+
+pub fn draw_waveform(ui: &mut egui::Ui, peaks: &[f32], duration: f64, start: f64, end: f64) {
     let (response, painter) =
         ui.allocate_painter(egui::vec2(ui.available_width(), 60.0), egui::Sense::hover());
     let rect = response.rect;
-    let duration = audio.samples.len() as f64 / f64::from(audio.sample_rate);
     painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
-    let selection = egui::Rect::from_min_max(
-        egui::pos2(
-            rect.left() + rect.width() * (start / duration) as f32,
-            rect.top(),
-        ),
-        egui::pos2(
-            rect.left() + rect.width() * (end / duration) as f32,
-            rect.bottom(),
-        ),
-    );
-    painter.rect_filled(
-        selection.intersect(rect),
-        0.0,
-        ui.visuals().selection.bg_fill,
-    );
+    if duration > 0.0 && end > start {
+        let selection = egui::Rect::from_min_max(
+            egui::pos2(
+                rect.left() + rect.width() * (start / duration).clamp(0.0, 1.0) as f32,
+                rect.top(),
+            ),
+            egui::pos2(
+                rect.left() + rect.width() * (end / duration).clamp(0.0, 1.0) as f32,
+                rect.bottom(),
+            ),
+        );
+        painter.rect_filled(
+            selection.intersect(rect),
+            0.0,
+            ui.visuals().selection.bg_fill,
+        );
+    }
+    if peaks.is_empty() || rect.width() <= 0.0 {
+        return;
+    }
     let bins = (rect.width() as usize).max(1);
     for x in 0..bins {
-        let from = x * audio.samples.len() / bins;
-        let to = ((x + 1) * audio.samples.len() / bins)
+        let from = x * peaks.len() / bins;
+        let to = ((x + 1) * peaks.len() / bins)
             .max(from + 1)
-            .min(audio.samples.len());
-        let peak = audio.samples[from..to]
-            .iter()
-            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+            .min(peaks.len());
+        let peak = peaks[from..to].iter().copied().fold(0.0_f32, f32::max);
         let height = peak * rect.height() / 2.0;
         painter.line_segment(
             [

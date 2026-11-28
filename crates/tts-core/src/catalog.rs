@@ -88,27 +88,54 @@ fn catalog_inner() -> Result<Vec<Package>, String> {
     let variants = parse(include_str!("../../../assets/kokoro-variants.json"))?;
     let compact = parse(include_str!("../../../assets/compact-english-assets.json"))?;
 
-    let mut kokoro = english.as_object().ok_or("english assets")?.clone();
-    let q8 = &variants["q8"];
-    kokoro.insert(
-        "model.onnx".into(),
-        serde_json::json!({ "url": q8["url"], "sha256": q8["sha256"], "bytes": q8["bytes"] }),
-    );
-    for voice in crate::kokoro::voices() {
-        let name = format!("{}.bin", voice.name);
-        kokoro.entry(name).or_insert_with(|| {
-            serde_json::json!({ "url": voice.url, "sha256": voice.sha256, "bytes": voice.bytes })
-        });
-    }
-    let mut packages = vec![Package {
-        id: "kokoro-en-q8",
-        title: "Kokoro English (Q8) — 28 US and UK voices",
-        backend: "kokoro",
-        languages: &["en"],
-        license: "Apache-2.0 (weights), BSD (CMU dictionary)",
-        source: "huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX".into(),
-        files: files_from(&kokoro)?,
-    }];
+    let build_kokoro_files = |variant_key: &str| -> Result<Vec<PackageFile>, String> {
+        let mut kokoro = english.as_object().ok_or("english assets")?.clone();
+        let entry = &variants[variant_key];
+        kokoro.insert(
+            "model.onnx".into(),
+            serde_json::json!({
+                "url": entry["url"],
+                "sha256": entry["sha256"],
+                "bytes": entry["bytes"],
+            }),
+        );
+        for voice in crate::kokoro::voices() {
+            let name = format!("{}.bin", voice.name);
+            kokoro.entry(name).or_insert_with(|| {
+                serde_json::json!({ "url": voice.url, "sha256": voice.sha256, "bytes": voice.bytes })
+            });
+        }
+        files_from(&kokoro)
+    };
+    let mut packages = vec![
+        Package {
+            id: "kokoro-en-q8",
+            title: "Kokoro English (Q8) — 28 US and UK voices",
+            backend: "kokoro",
+            languages: &["en"],
+            license: "Apache-2.0 (weights), BSD (CMU dictionary)",
+            source: "huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX".into(),
+            files: build_kokoro_files("q8")?,
+        },
+        Package {
+            id: "kokoro-en",
+            title: "Kokoro English (FP32) — 28 US and UK voices",
+            backend: "kokoro",
+            languages: &["en"],
+            license: "Apache-2.0 (weights), BSD (CMU dictionary)",
+            source: "huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX".into(),
+            files: build_kokoro_files("f32")?,
+        },
+        Package {
+            id: "kokoro-en-q4",
+            title: "Kokoro English (Q4 mixed FP32) — 28 US and UK voices",
+            backend: "kokoro",
+            languages: &["en"],
+            license: "Apache-2.0 (weights), BSD (CMU dictionary)",
+            source: "huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX".into(),
+            files: build_kokoro_files("q4")?,
+        },
+    ];
     for (key, id, title, backend) in [
         (
             "kitten",
@@ -151,6 +178,16 @@ fn catalog_inner() -> Result<Vec<Package>, String> {
             files,
         });
     }
+    let ukrainian = parse(include_str!("../../../assets/ukrainian-assets.json"))?;
+    packages.push(Package {
+        id: "piper-uk",
+        title: "Piper Ukrainian — 3 voices (lada, mykyta, tetiana)",
+        backend: "piper",
+        languages: &["uk"],
+        license: "MIT (repository); check docs/CYRILLIC.md for dataset provenance",
+        source: "huggingface.co/rhasspy/piper-voices".into(),
+        files: files_from(ukrainian.as_object().ok_or("ukrainian assets")?)?,
+    });
     for package in &packages {
         for file in &package.files {
             if file.url.is_none() && file.derived_from.is_none() {
@@ -207,14 +244,15 @@ pub fn install(
     progress: Progress<'_>,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(30))
+        .timeout_read(std::time::Duration::from_secs(60))
+        .build();
     install_with(id, voices_dir, mirror, progress, cancel, &|url| {
-        let response = ureq::get(url)
-            .timeout(std::time::Duration::from_secs(300))
-            .call()
-            .map_err(|e| match e {
-                ureq::Error::Status(code, _) => format!("{url} answered {code}"),
-                other => format!("{url}: {other}"),
-            })?;
+        let response = agent.get(url).call().map_err(|e| match e {
+            ureq::Error::Status(code, _) => format!("{url} answered {code}"),
+            other => format!("{url}: {other}"),
+        })?;
         Ok(Box::new(response.into_reader()))
     })
 }
@@ -328,9 +366,12 @@ fn install_with(
             std::fs::rename(stage.path().join(&file.name), &destination)
                 .map_err(|e| format!("{}: {e}", destination.display()))?;
         }
-        let marker = stage.path().join(MARKER);
-        std::fs::write(&marker, record).map_err(|e| e.to_string())?;
-        std::fs::rename(&marker, target.join(MARKER)).map_err(|e| e.to_string())?;
+        let mut marker = tempfile::NamedTempFile::new_in(&target).map_err(|e| e.to_string())?;
+        marker.write_all(&record).map_err(|e| e.to_string())?;
+        marker.as_file().sync_all().map_err(|e| e.to_string())?;
+        marker
+            .persist(target.join(MARKER))
+            .map_err(|e| e.to_string())?;
         return Ok(target);
     }
     std::fs::write(stage.path().join(MARKER), record).map_err(|e| e.to_string())?;
@@ -419,11 +460,18 @@ fn extract_npy(archive: &Path, name: &str) -> Result<Vec<u8>, String> {
         .ok_or("bad style name")?;
     let file = std::fs::File::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let mut entry = zip
+    let entry = zip
         .by_name(&format!("{stem}.npy"))
         .map_err(|e| format!("{stem}.npy: {e}"))?;
+    const MAX_NPY_BYTES: u64 = 16 * 1024 * 1024;
     let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    entry
+        .take(MAX_NPY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_NPY_BYTES {
+        return Err(format!("{stem}.npy: exceeds maximum style size"));
+    }
     if bytes.len() < 10 || &bytes[..8] != b"\x93NUMPY\x01\x00" {
         return Err(format!("{stem}.npy: not a version 1 .npy file"));
     }
@@ -446,7 +494,14 @@ mod tests {
         let packages = catalog();
         assert_eq!(
             packages.iter().map(|p| p.id).collect::<Vec<_>>(),
-            ["kokoro-en-q8", "kitten-nano-en", "inflect-nano-en"]
+            [
+                "kokoro-en-q8",
+                "kokoro-en",
+                "kokoro-en-q4",
+                "kitten-nano-en",
+                "inflect-nano-en",
+                "piper-uk",
+            ]
         );
         let kokoro = &packages[0];
         assert!(kokoro.files.iter().any(|f| f.name == "model.onnx"

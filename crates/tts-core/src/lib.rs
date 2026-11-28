@@ -108,6 +108,9 @@ pub fn read_wav(path: &std::path::Path) -> Result<Audio, Box<dyn std::error::Err
     let samples = match spec.sample_format {
         hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<Vec<_>, _>>()?,
         hound::SampleFormat::Int => {
+            if !(1..=32).contains(&spec.bits_per_sample) {
+                return Err("unsupported WAV bit depth".into());
+            }
             let scale = 2_f32.powi(i32::from(spec.bits_per_sample) - 1);
             reader
                 .samples::<i32>()

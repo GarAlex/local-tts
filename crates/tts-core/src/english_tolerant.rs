@@ -37,29 +37,72 @@ pub(crate) fn prepare(text: &str) -> String {
     out
 }
 
+/// Split text into `(leading_ws, [(word, trailing_ws), ...])`, preserving
+/// exact whitespace (spaces, tabs, newlines) so multi-line text stays intact.
+fn tokenize_ws(text: &str) -> (&str, Vec<(&str, &str)>) {
+    let lead_end = text
+        .find(|c: char| !c.is_whitespace())
+        .unwrap_or(text.len());
+    let lead = &text[..lead_end];
+    let mut rest = &text[lead_end..];
+    let mut parts = Vec::new();
+    while !rest.is_empty() {
+        let word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..word_end];
+        rest = &rest[word_end..];
+        let ws_end = rest
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(rest.len());
+        let ws = &rest[..ws_end];
+        rest = &rest[ws_end..];
+        parts.push((word, ws));
+    }
+    (lead, parts)
+}
+
+fn rejoin_ws(lead: &str, words: &[String], parts: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(
+        lead.len() + words.iter().map(String::len).sum::<usize>() + parts.len(),
+    );
+    out.push_str(lead);
+    for (word, &(_, ws)) in words.iter().zip(parts) {
+        out.push_str(word);
+        out.push_str(ws);
+    }
+    out
+}
+
 /// `https://www.promoshot.app/docs/` → `promoshot.app/docs`.
 fn spoken_urls(text: &str) -> String {
-    text.split(' ')
-        .map(|word| {
-            let lower = word.to_ascii_lowercase();
-            let mut rest = word;
+    let (lead, parts) = tokenize_ws(text);
+    let out: Vec<String> = parts
+        .iter()
+        .map(|&(word, _)| {
+            let trimmed = word.trim_start_matches(|c: char| "(\"'“".contains(c));
+            let prefix = &word[..word.len() - trimmed.len()];
+            let lower = trimmed.to_ascii_lowercase();
+            let mut rest = trimmed;
             for scheme in ["https://", "http://"] {
                 if lower.starts_with(scheme) {
-                    rest = &word[scheme.len()..];
+                    rest = &trimmed[scheme.len()..];
                 }
             }
             if rest.to_ascii_lowercase().starts_with("www.") && rest.len() > 4 {
                 rest = &rest[4..];
             }
-            if rest.len() == word.len() {
+            if rest.len() == trimmed.len() {
                 return word.to_string();
             }
             // A trailing slash says nothing aloud; keep sentence punctuation.
             let core = rest.trim_end_matches(|c: char| ",.;:!?)".contains(c));
-            format!("{}{}", core.trim_end_matches('/'), &rest[core.len()..])
+            format!(
+                "{prefix}{}{}",
+                core.trim_end_matches('/'),
+                &rest[core.len()..]
+            )
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    rejoin_ws(lead, &out, &parts)
 }
 
 /// Words after which a Roman numeral is a number.
@@ -72,7 +115,8 @@ const NUMBERING: &[&str] = &[
 /// `Chapter IV` → `Chapter 4`: a valid Roman numeral (1–3999, standard form)
 /// right after a numbering word.
 fn numbered_roman(text: &str) -> String {
-    let words: Vec<&str> = text.split(' ').collect();
+    let (lead, parts) = tokenize_ws(text);
+    let words: Vec<&str> = parts.iter().map(|&(w, _)| w).collect();
     let mut out: Vec<String> = Vec::with_capacity(words.len());
     for (i, word) in words.iter().enumerate() {
         let core = word.trim_end_matches(|c: char| ",.;:!?)".contains(c));
@@ -97,7 +141,7 @@ fn numbered_roman(text: &str) -> String {
             _ => out.push(word.to_string()),
         }
     }
-    out.join(" ")
+    rejoin_ws(lead, &out, &parts)
 }
 
 /// Names monarchs and popes are numbered by: a Roman numeral after one is an
@@ -269,7 +313,8 @@ const TIME_ZONES: &[(&str, &str)] = &[
 /// The word-level rewrites: scores, units per unit, units as adjectives,
 /// time zones after a time.
 fn word_rules(text: &str) -> String {
-    let words: Vec<&str> = text.split(' ').collect();
+    let (lead, parts) = tokenize_ws(text);
+    let words: Vec<&str> = parts.iter().map(|&(w, _)| w).collect();
     let bare = |w: &str| -> String {
         w.trim_matches(|c: char| ",.;:!?()\"'".contains(c))
             .to_string()
@@ -348,7 +393,7 @@ fn word_rules(text: &str) -> String {
         }
         out.push(word.to_string());
     }
-    out.join(" ")
+    rejoin_ws(lead, &out, &parts)
 }
 
 /// The value of a standard-form Roman numeral in capitals, 1–3999.
@@ -521,5 +566,13 @@ mod tests {
         ] {
             assert_eq!(prepare(keep), keep);
         }
+        assert_eq!(
+            prepare("Visit\nhttps://www.promoshot.app/docs/ or (https://example.com)."),
+            "Visit\npromoshot.app/docs or (example.com)."
+        );
+        assert_eq!(
+            prepare("Chapter\nIV and Louis\nXIV won\n112-108."),
+            "Chapter\n4 and Louis\nthe 14th won\n112 to 108."
+        );
     }
 }

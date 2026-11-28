@@ -10,6 +10,7 @@ struct Buffer {
     samples: Vec<f32>,
     error: Option<String>,
     complete: bool,
+    level: f32,
 }
 
 pub struct Recorder {
@@ -53,11 +54,12 @@ impl Recorder {
                 .unwrap_or_else(|_| "Default microphone".into()),
         })
     }
-    pub fn progress(&self) -> (f64, bool) {
+    pub fn progress(&self) -> (f64, bool, f32) {
         let buffer = self.buffer.lock().unwrap();
         (
             buffer.samples.len() as f64 / f64::from(self.rate),
             buffer.complete || buffer.error.is_some(),
+            buffer.level,
         )
     }
     pub fn finish(self) -> Result<Audio, String> {
@@ -93,10 +95,12 @@ where
         .build_input_stream(
             config,
             move |samples: &[T], _| {
-                if let Ok(mut buffer) = buffer.lock() {
+                // Never block the real-time audio callback thread on UI reads.
+                if let Ok(mut buffer) = buffer.try_lock() {
                     if buffer.complete {
                         return;
                     }
+                    let mut peak = 0.0_f32;
                     for frame in samples.chunks_exact(channels) {
                         let value = frame.iter().map(|s| f32::from_sample(*s)).sum::<f32>()
                             / channels as f32;
@@ -105,16 +109,19 @@ where
                             buffer.complete = true;
                             break;
                         }
-                        buffer.samples.push(value.clamp(-1.0, 1.0));
+                        let clamped = value.clamp(-1.0, 1.0);
+                        peak = peak.max(clamped.abs());
+                        buffer.samples.push(clamped);
                         if buffer.samples.len() >= limit {
                             buffer.complete = true;
                             break;
                         }
                     }
+                    buffer.level = peak;
                 }
             },
             move |error| {
-                if let Ok(mut buffer) = errors.lock() {
+                if let Ok(mut buffer) = errors.try_lock() {
                     buffer.error = Some(error.to_string());
                 }
             },

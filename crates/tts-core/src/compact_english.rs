@@ -137,6 +137,20 @@ impl CompactEnglish {
         self.run(request, cancel, false).map(|(audio, _, _)| audio)
     }
 
+    /// Timed synthesis observing cancellation (Kitten only).
+    pub fn synthesize_timed_cancellable(
+        &mut self,
+        request: &SynthesisRequest<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<TimedAudio, Error> {
+        let (audio, words, frame_seconds) = self.run(request, cancel, true)?;
+        Ok(TimedAudio {
+            audio,
+            words,
+            frame_seconds,
+        })
+    }
+
     /// The synthesis; with `timed`, also each spoken word's time from the
     /// model's per-token durations (Kitten only) and the seconds per unit.
     fn run(
@@ -246,6 +260,11 @@ impl CompactEnglish {
                     };
                     let out=self.first.run(ort::inputs!["input_ids"=>Tensor::from_array(Array2::from_shape_vec((1,len),tokens)?)?,"style"=>Tensor::from_array(Array2::from_shape_vec((1,256),style)?)?,"speed"=>Tensor::from_array(([1],vec![prior/request.duration_scale]))?])?;
                     let mut samples = out["waveform"].try_extract_tensor::<f32>()?.1.to_vec();
+                    let kept = if samples.len() > 5000 {
+                        samples.len() - 5000
+                    } else {
+                        samples.len()
+                    };
                     if timed {
                         // `duration`: frames per input token, the pads included.
                         let durations = out["duration"].try_extract_tensor::<i64>()?.1.to_vec();
@@ -259,7 +278,6 @@ impl CompactEnglish {
                         let start = joined.as_ref().map_or(0, |a| {
                             a.samples.len() + crate::paragraph::gap_samples(a.sample_rate)
                         });
-                        let kept = samples.len().saturating_sub(5000);
                         let in_chunk: Vec<_> =
                             crate::kokoro::chunk_tokens(&chunk, offset, &spans, 0)
                                 .into_iter()
@@ -282,7 +300,7 @@ impl CompactEnglish {
                             kept as f64 / 24000.0,
                         ));
                     }
-                    samples.truncate(samples.len().saturating_sub(5000));
+                    samples.truncate(kept);
                     samples
                 };
                 crate::paragraph::check_cancel(cancel).map_err(std::io::Error::other)?;

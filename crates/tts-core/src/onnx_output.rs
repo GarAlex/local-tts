@@ -81,10 +81,8 @@ fn fields(bytes: &[u8]) -> Result<Vec<Field>, String> {
     Ok(out)
 }
 
-/// Graph output names, in order.
-pub fn outputs(model: &[u8]) -> Result<Vec<String>, String> {
-    let graph = graph_range(model)?;
-    let bytes = &model[graph.0..graph.1];
+/// Graph output names from a raw graph message slice.
+fn graph_outputs(bytes: &[u8]) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     for (field, _, _, payload, end) in fields(bytes)? {
         if field == 12 {
@@ -98,21 +96,31 @@ pub fn outputs(model: &[u8]) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-fn graph_range(model: &[u8]) -> Result<(usize, usize), String> {
+/// Graph output names, in order.
+pub fn outputs(model: &[u8]) -> Result<Vec<String>, String> {
+    let (_, start, end) = graph_span(model)?;
+    graph_outputs(&model[start..end])
+}
+
+/// `(field_header_start, payload_start, payload_end)` of the model's field-7 graph.
+fn graph_span(model: &[u8]) -> Result<(usize, usize, usize), String> {
     fields(model)?
         .into_iter()
         .find(|f| f.0 == 7 && f.1 == 2)
-        .map(|f| (f.3, f.4))
+        .map(|f| (f.2, f.3, f.4))
         .ok_or_else(|| "ONNX model has no graph".into())
 }
 
 /// `model` with the tensor `name` added as a graph output called `as_name`
 /// of element type `elem`. Already an output: unchanged (idempotent).
 pub fn expose(model: &[u8], name: &str, as_name: &str, elem: ElemType) -> Result<Vec<u8>, String> {
-    if outputs(model)?.iter().any(|o| o == as_name) {
+    let (header_start, start, end) = graph_span(model)?;
+    if graph_outputs(&model[start..end])?
+        .iter()
+        .any(|o| o == as_name)
+    {
         return Ok(model.to_vec());
     }
-    let (start, end) = graph_range(model)?;
     // The output: an Identity node renames the tensor, then the new name is
     // declared an output — the graph's own value stays where it was.
     let mut node = Vec::new();
@@ -128,17 +136,18 @@ pub fn expose(model: &[u8], name: &str, as_name: &str, elem: ElemType) -> Result
     let mut info = Vec::new();
     put_bytes(&mut info, 1, as_name.as_bytes());
     put_bytes(&mut info, 2, &kind);
-    let mut graph = model[start..end].to_vec();
-    put_bytes(&mut graph, 1, &node);
-    put_bytes(&mut graph, 12, &info);
-    let header_start = fields(model)?
-        .into_iter()
-        .find(|f| f.0 == 7 && f.1 == 2)
-        .map(|f| f.2)
-        .expect("graph found above");
-    let mut out = Vec::with_capacity(model.len() + 128);
+    let mut suffix = Vec::new();
+    put_bytes(&mut suffix, 1, &node);
+    put_bytes(&mut suffix, 12, &info);
+    // Stream-copy the existing graph bytes directly into the single output buffer
+    // rather than cloning the full graph a second time in memory.
+    let new_graph_len = (end - start) + suffix.len();
+    let mut out = Vec::with_capacity(model.len() + suffix.len() + 16);
     out.extend_from_slice(&model[..header_start]);
-    put_bytes(&mut out, 7, &graph);
+    put_varint(&mut out, 7 << 3 | 2);
+    put_varint(&mut out, new_graph_len as u64);
+    out.extend_from_slice(&model[start..end]);
+    out.extend_from_slice(&suffix);
     out.extend_from_slice(&model[end..]);
     Ok(out)
 }

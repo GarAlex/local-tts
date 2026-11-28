@@ -305,18 +305,19 @@ impl English {
         let mut spans: Vec<PhonemeWord> = Vec::new();
         let mut flush = |word: &mut String, out: &mut String| -> Result<(), String> {
             if !word.is_empty() {
-                let spelled = if self.overrides.contains_key(&word.to_lowercase()) {
+                let lower = word.to_lowercase();
+                let spelled = if self.overrides.contains_key(&lower) {
                     None
                 } else {
                     spell(word)
                 };
                 let start = out.len();
                 // Lexicon entries are exact: no American flap or destressing.
-                let overridden = self.overrides.contains_key(&word.to_lowercase())
-                    || self.narration.contains_key(&word.to_lowercase());
-                if let Some(pronunciation) = self.overrides.get(&word.to_lowercase()) {
+                let overridden =
+                    self.overrides.contains_key(&lower) || self.narration.contains_key(&lower);
+                if let Some(pronunciation) = self.overrides.get(&lower) {
                     out.push_str(pronunciation);
-                } else if let Some(pronunciation) = self.narration.get(&word.to_lowercase()) {
+                } else if let Some(pronunciation) = self.narration.get(&lower) {
                     out.push_str(pronunciation);
                 } else if spelled.is_some() {
                     out.push_str(&spoken_letters(word).ok_or("cannot spell")?);
@@ -329,7 +330,7 @@ impl English {
                             .join(""),
                     );
                 } else {
-                    if let Some(pronunciation) = self.dictionary.get(&word.to_lowercase()) {
+                    if let Some(pronunciation) = self.dictionary.get(&lower) {
                         out.push_str(pronunciation);
                     } else if current && matches!(word.as_str(), "miz" | "zeroth") {
                         // Original readings for two normalization words absent in CMU.

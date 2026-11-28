@@ -6,14 +6,16 @@ use std::sync::{
     mpsc,
 };
 
+type LatestClip = Arc<Mutex<Option<(u64, Arc<Audio>)>>>;
+
 pub struct Player {
     tx: mpsc::SyncSender<()>,
-    latest: Arc<Mutex<Option<(u64, Audio)>>>,
+    latest: LatestClip,
     current: Arc<AtomicU64>,
     pending: Option<u64>,
 }
 trait Backend {
-    fn play(&mut self, audio: Audio, current: &AtomicU64, id: u64) -> Result<(), String>;
+    fn play(&mut self, audio: Arc<Audio>, current: &AtomicU64, id: u64) -> Result<(), String>;
     fn stop(&mut self);
 }
 #[derive(Default)]
@@ -21,7 +23,7 @@ struct Device {
     active: Option<(rodio::OutputStream, rodio::Sink)>,
 }
 impl Backend for Device {
-    fn play(&mut self, audio: Audio, current: &AtomicU64, id: u64) -> Result<(), String> {
+    fn play(&mut self, audio: Arc<Audio>, current: &AtomicU64, id: u64) -> Result<(), String> {
         self.stop();
         let (stream, handle) = rodio::OutputStream::try_default().map_err(|e| e.to_string())?;
         // A slow driver may return after Stop or a newer request. Never start that audio.
@@ -35,7 +37,7 @@ impl Backend for Device {
         sink.append(rodio::buffer::SamplesBuffer::new(
             1,
             audio.sample_rate,
-            audio.samples,
+            audio.samples.clone(),
         ));
         self.active = Some((stream, sink));
         Ok(())
@@ -53,7 +55,7 @@ impl Player {
         report: impl Fn(u64, Result<(), String>) + Send + 'static,
     ) -> Self {
         let (tx, rx) = mpsc::sync_channel(1);
-        let latest = Arc::new(Mutex::new(None::<(u64, Audio)>));
+        let latest = Arc::new(Mutex::new(None::<(u64, Arc<Audio>)>));
         let worker_latest = latest.clone();
         let current = Arc::new(AtomicU64::new(0));
         let worker_current = current.clone();
@@ -79,7 +81,7 @@ impl Player {
             pending: None,
         }
     }
-    pub fn play(&mut self, audio: Audio) {
+    pub fn play(&mut self, audio: Arc<Audio>) {
         let id = self.current.fetch_add(1, Ordering::SeqCst) + 1;
         self.pending = Some(id);
         // Retain at most one queued clip while a device driver is stalled.
@@ -120,7 +122,7 @@ mod tests {
         started: mpsc::Sender<u64>,
     }
     impl Backend for Stalled {
-        fn play(&mut self, _: Audio, current: &AtomicU64, id: u64) -> Result<(), String> {
+        fn play(&mut self, _: Arc<Audio>, current: &AtomicU64, id: u64) -> Result<(), String> {
             self.entered.send(()).unwrap();
             self.release.recv().unwrap();
             if current.load(Ordering::SeqCst) == id {
@@ -146,10 +148,10 @@ mod tests {
                 let _ = reported_tx.send((id, result));
             },
         );
-        let audio = Audio {
+        let audio = Arc::new(Audio {
             sample_rate: 22050,
             samples: vec![0.0; 10],
-        };
+        });
         player.play(audio.clone());
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
         player.stop();
@@ -169,10 +171,10 @@ mod tests {
         assert_eq!(started.recv_timeout(Duration::from_secs(2)).unwrap(), id);
         assert!(started.try_recv().is_err());
         // Drop while initialization is blocked also must return without waiting.
-        player.play(Audio {
+        player.play(Arc::new(Audio {
             sample_rate: 22050,
             samples: vec![0.0],
-        });
+        }));
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
         drop(player);
         release.send(()).unwrap();

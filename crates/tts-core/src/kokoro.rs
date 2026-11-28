@@ -3,7 +3,8 @@ use crate::{
 };
 use ndarray::Array2;
 use ort::{session::Session, value::Tensor};
-use std::{collections::HashMap, path::Path};
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, path::Path, sync::OnceLock};
 
 #[derive(Debug)]
 pub struct Error(pub String);
@@ -45,9 +46,11 @@ impl Variant {
         }
     }
     fn from_digest(digest: &str) -> Result<Self, String> {
-        let variants: serde_json::Value =
+        static VARIANTS: OnceLock<serde_json::Value> = OnceLock::new();
+        let variants = VARIANTS.get_or_init(|| {
             serde_json::from_str(include_str!("../../../assets/kokoro-variants.json"))
-                .map_err(|e| e.to_string())?;
+                .expect("bundled Kokoro variant pins are valid")
+        });
         Self::ALL
             .into_iter()
             .find(|variant| variants[variant.id()]["sha256"].as_str() == Some(digest))
@@ -85,25 +88,30 @@ pub struct KokoroVoice {
 /// Every pinned English voice, the default first, then by grade order of
 /// the upstream list.
 pub fn voices() -> Vec<KokoroVoice> {
-    let doc: serde_json::Value =
-        serde_json::from_str(include_str!("../../../assets/kokoro-voices.json"))
-            .expect("bundled Kokoro voice pins are valid");
-    let mut voices: Vec<KokoroVoice> = doc["voices"]
-        .as_object()
-        .expect("voices object")
-        .iter()
-        .map(|(name, v)| KokoroVoice {
-            name: name.clone(),
-            accent: v["accent"].as_str().unwrap_or_default().into(),
-            gender: v["gender"].as_str().unwrap_or_default().into(),
-            grade: v["grade"].as_str().unwrap_or_default().into(),
-            url: v["url"].as_str().unwrap_or_default().into(),
-            sha256: v["sha256"].as_str().unwrap_or_default().into(),
-            bytes: v["bytes"].as_u64().unwrap_or_default(),
+    static VOICES: OnceLock<Vec<KokoroVoice>> = OnceLock::new();
+    VOICES
+        .get_or_init(|| {
+            let doc: serde_json::Value =
+                serde_json::from_str(include_str!("../../../assets/kokoro-voices.json"))
+                    .expect("bundled Kokoro voice pins are valid");
+            let mut voices: Vec<KokoroVoice> = doc["voices"]
+                .as_object()
+                .expect("voices object")
+                .iter()
+                .map(|(name, v)| KokoroVoice {
+                    name: name.clone(),
+                    accent: v["accent"].as_str().unwrap_or_default().into(),
+                    gender: v["gender"].as_str().unwrap_or_default().into(),
+                    grade: v["grade"].as_str().unwrap_or_default().into(),
+                    url: v["url"].as_str().unwrap_or_default().into(),
+                    sha256: v["sha256"].as_str().unwrap_or_default().into(),
+                    bytes: v["bytes"].as_u64().unwrap_or_default(),
+                })
+                .collect();
+            voices.sort_by_key(|v| (v.name != DEFAULT_VOICE, v.accent != "us", v.name.clone()));
+            voices
         })
-        .collect();
-    voices.sort_by_key(|v| (v.name != DEFAULT_VOICE, v.accent != "us", v.name.clone()));
-    voices
+        .clone()
 }
 
 fn parse_style(bytes: &[u8]) -> Result<Vec<f32>, String> {
@@ -141,24 +149,37 @@ impl Kokoro {
         let load = || -> Result<Self, Box<dyn std::error::Error>> {
             let assets: serde_json::Value =
                 serde_json::from_str(include_str!("../../../assets/english-assets.json"))?;
-            let variant = Variant::from_digest(
-                &crate::integrity::hash_file(root, "model.onnx").map_err(std::io::Error::other)?,
-            )
-            .map_err(std::io::Error::other)?;
-            let mut hashes = std::collections::BTreeMap::new();
-            for name in ["tokenizer.json", "af_heart.bin"] {
-                hashes.insert(
-                    name.into(),
-                    assets[name]["sha256"]
-                        .as_str()
-                        .ok_or("missing pinned checksum")?
-                        .to_string(),
-                );
-            }
-            crate::integrity::verify(root, &hashes, &["tokenizer.json", "af_heart.bin"])
+            let read_verified = |name: &str, expected: &str| -> Result<Vec<u8>, std::io::Error> {
+                let bytes =
+                    crate::integrity::read_bounded(root, name).map_err(std::io::Error::other)?;
+                let digest = format!("{:x}", Sha256::digest(&bytes));
+                if digest != expected.to_lowercase() {
+                    return Err(std::io::Error::other(format!(
+                        "checksum mismatch for {name}"
+                    )));
+                }
+                Ok(bytes)
+            };
+            // Read model.onnx once, verify its pinned digest in memory, then
+            // expose durations if requested and drop the unpatched buffer before
+            // ORT copies the graph into its session.
+            let raw_model = crate::integrity::read_bounded(root, "model.onnx")
                 .map_err(std::io::Error::other)?;
-            let config: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(root.join("tokenizer.json"))?)?;
+            let variant = Variant::from_digest(&format!("{:x}", Sha256::digest(&raw_model)))
+                .map_err(std::io::Error::other)?;
+            let tokenizer_bytes = read_verified(
+                "tokenizer.json",
+                assets["tokenizer.json"]["sha256"]
+                    .as_str()
+                    .ok_or("missing pinned checksum")?,
+            )?;
+            let default_style_bytes = read_verified(
+                "af_heart.bin",
+                assets["af_heart.bin"]["sha256"]
+                    .as_str()
+                    .ok_or("missing pinned checksum")?,
+            )?;
+            let config: serde_json::Value = serde_json::from_slice(&tokenizer_bytes)?;
             let mut vocab = HashMap::new();
             for (key, id) in config["model"]["vocab"]
                 .as_object()
@@ -174,8 +195,7 @@ impl Kokoro {
             let mut styles = HashMap::new();
             styles.insert(
                 DEFAULT_VOICE.to_string(),
-                parse_style(&std::fs::read(root.join("af_heart.bin"))?)
-                    .map_err(std::io::Error::other)?,
+                parse_style(&default_style_bytes).map_err(std::io::Error::other)?,
             );
             // Further voices are optional; one that is present must match
             // its pin, so a tampered or truncated file never loads.
@@ -184,29 +204,27 @@ impl Kokoro {
                 if !root.join(&file).is_file() {
                     continue;
                 }
-                let pin = std::collections::BTreeMap::from([(file.clone(), voice.sha256.clone())]);
-                crate::integrity::verify(root, &pin, &[file.as_str()])
-                    .map_err(std::io::Error::other)?;
+                let bytes = read_verified(&file, &voice.sha256)?;
                 styles.insert(
                     voice.name.clone(),
-                    parse_style(&std::fs::read(root.join(&file))?)
-                        .map_err(std::io::Error::other)?,
+                    parse_style(&bytes).map_err(std::io::Error::other)?,
                 );
             }
             // The pinned file's bytes, with the encoder's per-token
             // durations exposed as an extra output — in memory only, after
             // the checksum: the file and its pin never change.
-            let model = std::fs::read(root.join("model.onnx"))?;
             let model = if patch {
-                crate::onnx_output::expose(
-                    &model,
+                let patched = crate::onnx_output::expose(
+                    &raw_model,
                     DURATIONS_TENSOR,
                     "durations",
                     crate::onnx_output::ElemType::Float,
                 )
-                .map_err(std::io::Error::other)?
+                .map_err(std::io::Error::other)?;
+                drop(raw_model);
+                patched
             } else {
-                model
+                raw_model
             };
             Ok(Self {
                 variant,
@@ -365,6 +383,18 @@ impl Kokoro {
 
 impl TimedSynthesizer for Kokoro {
     fn synthesize_timed(&mut self, request: &SynthesisRequest<'_>) -> Result<TimedAudio, Error> {
+        self.synthesize_timed_cancellable(request, &std::sync::atomic::AtomicBool::new(false))
+    }
+}
+
+impl Kokoro {
+    /// Timed synthesis observing cancellation before and after each model chunk.
+    pub fn synthesize_timed_cancellable(
+        &mut self,
+        request: &SynthesisRequest<'_>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<TimedAudio, Error> {
+        crate::paragraph::check_cancel(cancel).map_err(Error)?;
         if request.language != Language::En {
             return Err(Error("Kokoro packages support English only".into()));
         }
@@ -383,8 +413,10 @@ impl TimedSynthesizer for Kokoro {
         let mut words: Vec<(usize, crate::SpokenWord)> = Vec::new();
         let mut frame_seconds = SAMPLES_PER_FRAME / 24000.0;
         for (chunk, offset) in &chunks {
+            crate::paragraph::check_cancel(cancel).map_err(Error)?;
             let (audio, durations) =
                 self.synthesize_phonemes_timed_as(request.speaker, chunk, request.duration_scale)?;
+            crate::paragraph::check_cancel(cancel).map_err(Error)?;
             let frames: i64 = durations.iter().map(|d| (*d).max(0)).sum();
             if frames <= 0 {
                 return Err(Error(
@@ -407,6 +439,7 @@ impl TimedSynthesizer for Kokoro {
             ));
             crate::paragraph::append(&mut output, audio).map_err(Error)?;
         }
+        crate::paragraph::check_cancel(cancel).map_err(Error)?;
         Ok(TimedAudio {
             audio: output.ok_or_else(|| Error("enter text".into()))?,
             words: crate::merge_split_words(words),

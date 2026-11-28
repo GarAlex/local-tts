@@ -7,6 +7,7 @@ extern "C" {
 #endif
 typedef struct TtsEngine TtsEngine;
 typedef struct TtsAudio TtsAudio;
+typedef struct TtsTimedAudio TtsTimedAudio;
 typedef struct TtsCancel TtsCancel;
 enum { TTS_KOKORO = 0, TTS_VITS = 1, TTS_PIPER_UK = 2, TTS_VOSK_RU = 3, TTS_CHATTERBOX = 4, TTS_QWEN_DESIGN = 5, TTS_INFLECT_NANO = 6, TTS_KITTEN_NANO = 7, TTS_MATH_EN = 8, TTS_MATH_STUDENT_EN = 9 };
 enum { TTS_ENGLISH = 0, TTS_RUSSIAN = 1, TTS_UKRAINIAN = 2,
@@ -118,6 +119,29 @@ typedef struct TtsEffectsV2 {
 TtsEffectsV2 tts_effects_v2_default(void);
 int32_t tts_audio_process_v2(const TtsAudio *audio, const TtsEffectsV2 *settings,
                             TtsAudio **output, char **error);
+/* English narration fallback (Kokoro, Kitten, Inflect, English CMU VITS):
+   when enabled != 0, expand dates/money/URLs via NeMo grammars and guess
+   unknown names instead of refusing them. Serialized with synthesis. */
+int32_t tts_engine_set_fallback(TtsEngine *engine, int32_t enabled, char **error);
+/* Load CMU-format pronunciation overrides into an English CMU engine
+   (Kokoro, Kitten, Inflect, English CMU VITS). Serialized with synthesis. */
+int32_t tts_engine_add_lexicon(TtsEngine *engine, const char *path, char **error);
+/* Timed synthesis with per-word timestamps from the model's duration predictor
+   (Kokoro and Kitten). NULL cancellation disables cancellation. Borrowed PCM
+   and word strings remain valid until tts_timed_audio_free. */
+int32_t tts_synthesize_timed(TtsEngine *engine, const char *text, uint32_t language,
+                             const char *speaker, float duration_scale, const TtsCancel *cancel,
+                             TtsTimedAudio **output, char **error);
+const float *tts_timed_audio_samples(const TtsTimedAudio *timed);
+size_t tts_timed_audio_length(const TtsTimedAudio *timed);
+uint32_t tts_timed_audio_sample_rate(const TtsTimedAudio *timed);
+double tts_timed_audio_frame_seconds(const TtsTimedAudio *timed);
+size_t tts_timed_audio_word_count(const TtsTimedAudio *timed);
+const char *tts_timed_audio_word_text(const TtsTimedAudio *timed, size_t index);
+double tts_timed_audio_word_start(const TtsTimedAudio *timed, size_t index);
+double tts_timed_audio_word_end(const TtsTimedAudio *timed, size_t index);
+int32_t tts_timed_audio_write_wav(const TtsTimedAudio *timed, const char *path, char **error);
+void tts_timed_audio_free(TtsTimedAudio *timed);
 void tts_engine_free(TtsEngine *engine);
 void tts_audio_free(TtsAudio *audio);
 void tts_error_free(char *error);

@@ -130,15 +130,14 @@ impl Frontend {
         crate::context::stress(&corrected, Language::Ru).map_err(Error)
     }
     pub fn tokenize(&self, text: &str) -> Result<Vec<i64>, Error> {
-        let ids = self.tokenize_unbounded(text)?;
+        self.tokenize_prepared_bounded(&self.prepare_text(text)?)
+    }
+    fn tokenize_prepared_bounded(&self, text: &str) -> Result<Vec<i64>, Error> {
+        let ids = self.tokenize_prepared(text)?;
         if ids.len() > 1024 {
             return Err(Error("Russian chunk exceeds 1024 tokens".into()));
         }
         Ok(ids)
-    }
-    fn tokenize_unbounded(&self, text: &str) -> Result<Vec<i64>, Error> {
-        let text = self.prepare_text(text)?;
-        self.tokenize_prepared(&text)
     }
     fn tokenize_prepared(&self, text: &str) -> Result<Vec<i64>, Error> {
         let map = &self.config.phoneme_id_map;
@@ -210,11 +209,17 @@ impl Frontend {
             crate::frontend::normalize(&expanded.replace('—', "-"), Language::Ru).map_err(Error)?;
         let corrected = self.pronunciations.apply(&legacy).map_err(Error)?;
         let tokens = self.tokenize_prepared(&corrected)?;
-        Ok(tokens[2..tokens.len() - 2]
+        let symbols = training_symbols();
+        tokens[2..tokens.len() - 2]
             .iter()
             .step_by(2)
-            .map(|id| training_symbols()[*id as usize])
-            .collect())
+            .map(|id| {
+                usize::try_from(*id)
+                    .ok()
+                    .and_then(|idx| symbols.get(idx).copied())
+                    .ok_or_else(|| Error(format!("Russian phoneme id {id} out of range")))
+            })
+            .collect()
     }
 }
 pub const TRAINING_VERSION: &str = "vosk-ru-phones-v1";
@@ -252,7 +257,8 @@ impl Vosk {
         let load = || -> Result<Self, Box<dyn std::error::Error>> {
             let assets: serde_json::Value =
                 serde_json::from_str(include_str!("../../../assets/russian-assets.json"))?;
-            let hashes = ["model.onnx", "config.json", "dictionary"]
+            // `dictionary` is verified by `Frontend::load` immediately below.
+            let hashes = ["model.onnx", "config.json"]
                 .into_iter()
                 .map(|name| {
                     Ok((
@@ -264,7 +270,7 @@ impl Vosk {
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>, Box<dyn std::error::Error>>>()?;
-            crate::integrity::verify(root, &hashes, &["model.onnx", "config.json", "dictionary"])
+            crate::integrity::verify(root, &hashes, &["model.onnx", "config.json"])
                 .map_err(std::io::Error::other)?;
             let config: Config = serde_json::from_slice(&std::fs::read(root.join("config.json"))?)?;
             let mut frontend = Frontend::load(&root.join("dictionary"))?;
@@ -314,7 +320,7 @@ impl Vosk {
         let parts = crate::paragraph::chunks(&text, 180).map_err(Error)?;
         let chunks = parts
             .iter()
-            .map(|part| self.tokenize(part))
+            .map(|part| self.frontend.tokenize_prepared_bounded(part))
             .collect::<Result<Vec<_>, _>>()?;
         let mut audio = None;
         for ids in chunks {

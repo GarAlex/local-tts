@@ -5,6 +5,28 @@ use std::{collections::BTreeMap, fs, io::Read, path::Path, sync::atomic::AtomicB
 pub fn hash_file(root: &Path, name: &str) -> Result<String, String> {
     hash_file_cancellable(root, name, &AtomicBool::new(false))
 }
+/// Safely resolve and read a bounded regular file inside `root` (at most 2 GB).
+pub(crate) fn read_bounded(root: &Path, name: &str) -> Result<Vec<u8>, String> {
+    if !crate::dataset::safe_relative(name) {
+        return Err("unsafe integrity path".into());
+    }
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let path = root
+        .join(name)
+        .canonicalize()
+        .map_err(|e| format!("{name}: {e}"))?;
+    if !path.starts_with(&root) {
+        return Err("integrity file escapes package".into());
+    }
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > 2_000_000_000 {
+        return Err("package file exceeds two gigabytes or is not a regular file".into());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
 /// Hash with cancellation checked between 64 KiB reads.
 pub fn hash_file_cancellable(
     root: &Path,
@@ -95,6 +117,10 @@ pub fn seal_vits(root: &Path) -> Result<(), String> {
     if manifest.frontend != "grapheme-v1"
         && manifest.frontend != crate::frontend::VERSION
         && manifest.frontend != crate::training::IPA_FRONTEND
+        && manifest.frontend != crate::piper_training::VERSION
+        && manifest.frontend != crate::vosk::TRAINING_VERSION
+        && manifest.frontend != crate::css10::VERSION
+        && manifest.frontend != crate::neon::VERSION
     {
         return Err("only VITS packages can be sealed".into());
     }
@@ -112,6 +138,9 @@ pub fn seal_vits(root: &Path) -> Result<(), String> {
         for name in ["cmudict.dict", "CMU-LICENSE.txt"] {
             hashes.insert(name.into(), hash_file(root, name)?);
         }
+    }
+    if manifest.frontend == crate::vosk::TRAINING_VERSION {
+        hashes.insert("dictionary".into(), hash_file(root, "dictionary")?);
     }
     if root.join("reference.json").exists() {
         hashes.insert("reference.json".into(), hash_file(root, "reference.json")?);

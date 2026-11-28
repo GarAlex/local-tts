@@ -64,16 +64,34 @@ impl Editor {
                     self.status=match self.reload() { Ok(())=>"Reloaded saved corrections".into(), Err(error)=>error };
                 }
             });
-            if let Some(file)=&self.file {
-                let rows:Vec<_>=file.data().entries().map(|(key,value)|(key.to_string(),value.to_string())).collect();
-                ui.label(format!("{} saved word(s)",rows.len()));
-                let mut remove=None;
-                egui::ScrollArea::vertical().id_salt("stress-entries").max_height(100.0).show(ui,|ui| {
-                    for (key,value) in rows { ui.horizontal(|ui| { ui.label(format!("{key} → {value}")); if ui.button("Remove").clicked() { remove=Some(key); } }); }
-                });
-                if let Some(word)=remove {
-                    let result=(||->Result<(),String> { let file=self.file.as_mut().unwrap(); let mut data=file.data().clone(); data.remove(&word)?; file.save(data) })();
-                    self.status=match result { Ok(())=>format!("Removed {word}"), Err(error)=>error };
+            if let Some(file) = &self.file {
+                let count = file.data().entries().count();
+                ui.label(format!("{count} saved word(s)"));
+                let mut remove: Option<String> = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("stress-entries")
+                    .max_height(100.0)
+                    .show(ui, |ui| {
+                        for (key, value) in file.data().entries() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{key} → {value}"));
+                                if ui.button("Remove").clicked() {
+                                    remove = Some(key.to_string());
+                                }
+                            });
+                        }
+                    });
+                if let Some(word) = remove {
+                    let result = (|| -> Result<(), String> {
+                        let file = self.file.as_mut().unwrap();
+                        let mut data = file.data().clone();
+                        data.remove(&word)?;
+                        file.save(data)
+                    })();
+                    self.status = match result {
+                        Ok(()) => format!("Removed {word}"),
+                        Err(error) => error,
+                    };
                 }
             }
             if !self.status.is_empty() { ui.label(&self.status); }

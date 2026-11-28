@@ -87,6 +87,28 @@ fn list_voices_is_json_and_needs_no_model_for_fixed_backends() {
     assert_eq!(listing["default"], "F01");
     assert_eq!(listing["languages"], serde_json::json!(["ru"]));
     assert_eq!(listing["voices"].as_array().unwrap().len(), 5);
+    let cb = cli()
+        .args(["--list-voices", "--backend", "chatterbox"])
+        .output()
+        .unwrap();
+    assert!(cb.status.success());
+    let cb_listing: serde_json::Value = serde_json::from_slice(&cb.stdout).unwrap();
+    assert!(
+        cb_listing["languages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l == "ru"),
+        "Chatterbox supports Russian"
+    );
+    assert!(
+        cli()
+            .args(["--backend", "kokoro", "--help"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     for args in [
         vec!["--list-voices", "--backend", "piper"],
         vec!["--list-voices", "--text", "a"],
@@ -100,6 +122,29 @@ fn list_voices_is_json_and_needs_no_model_for_fixed_backends() {
             "out.wav",
             "--lexicon",
             "x",
+            "--text",
+            "a",
+        ],
+        vec![
+            "--backend",
+            "vosk",
+            "--model",
+            "missing",
+            "--output",
+            "out.wav",
+            "--timings",
+            "--text",
+            "a",
+        ],
+        vec![
+            "--backend",
+            "kokoro",
+            "--model",
+            "missing",
+            "--output",
+            "out.wav",
+            "--exaggeration",
+            "0.7",
             "--text",
             "a",
         ],
